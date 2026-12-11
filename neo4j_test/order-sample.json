@@ -1,0 +1,55 @@
+{
+  "format_version": 2,
+  "mode": "ddd",
+  "nodes": [
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de01",
+      "name": "書籍を注文する",
+      "event_storming_kind": "command"
+    },
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de02",
+      "name": "注文",
+      "event_storming_kind": "aggregate"
+    },
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de03",
+      "name": "書籍が注文された",
+      "event_storming_kind": "domain_event"
+    },
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de04",
+      "name": "決済を依頼する",
+      "event_storming_kind": "policy"
+    }
+  ],
+  "edges": [
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de11",
+      "source_id": "83a48bad-2032-45e2-a33b-5d5a0653de01",
+      "target_id": "83a48bad-2032-45e2-a33b-5d5a0653de02",
+      "label": "集約に操作を要求する",
+      "event_storming_relation": "handled_by"
+    },
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de12",
+      "source_id": "83a48bad-2032-45e2-a33b-5d5a0653de02",
+      "target_id": "83a48bad-2032-45e2-a33b-5d5a0653de03",
+      "label": "イベントを発行する",
+      "event_storming_relation": "emits"
+    },
+    {
+      "id": "83a48bad-2032-45e2-a33b-5d5a0653de13",
+      "source_id": "83a48bad-2032-45e2-a33b-5d5a0653de03",
+      "target_id": "83a48bad-2032-45e2-a33b-5d5a0653de04",
+      "label": "判断のきっかけになる",
+      "event_storming_relation": "triggers"
+    }
+  ],
+  "node_positions": [
+    { "node_id": "83a48bad-2032-45e2-a33b-5d5a0653de01", "x": 130.0, "y": 105.0 },
+    { "node_id": "83a48bad-2032-45e2-a33b-5d5a0653de02", "x": 435.0, "y": 105.0 },
+    { "node_id": "83a48bad-2032-45e2-a33b-5d5a0653de03", "x": 435.0, "y": 300.0 },
+    { "node_id": "83a48bad-2032-45e2-a33b-5d5a0653de04", "x": 130.0, "y": 300.0 }
+  ]
+}

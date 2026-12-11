@@ -1,0 +1,12 @@
+# Combine with ../docker/neo4j-compose.yml via run.sh.
+services:
+  neo4j:
+    ports:
+      - "127.0.0.1:17474:7474"
+      - "127.0.0.1:17687:7687"
+    environment:
+      NEO4J_server_http_enabled: "true"
+      NEO4J_server_http_advertised__address: localhost:17474
+      NEO4J_server_https_advertised__address: localhost:17473
+      NEO4J_server_bolt_listen__address: 0.0.0.0:7687
+      NEO4J_server_bolt_advertised__address: localhost:17687
