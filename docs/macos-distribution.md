@@ -7,7 +7,7 @@ Apple Silicon 搭載の Mac が対象です。ZIP の中にはアイコン付き
 Rust の stable ツールチェーンと Xcode Command Line Tools を用意し、リポジトリのルートで実行します。
 
 ```sh
-./apps/desktop/macos/package.sh
+make app
 open "apps/desktop/target/macos/Light Bringer.app"
 ```
 
