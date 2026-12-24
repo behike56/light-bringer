@@ -67,10 +67,16 @@ struct Editor {
 }
 
 pub fn run() {
-    application()
-        .with_assets(assets::Assets)
+    let app = application();
+
+    // Finder can deliver file URLs before the first window exists.
+    let (sender, requests) = async_channel::unbounded();
+    app.on_open_urls(move |urls| {
+        let _ = sender.try_send(urls);
+    });
+    app.with_assets(assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
+        .run(move |cx| {
             init(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewProject, None),
@@ -125,6 +131,20 @@ pub fn run() {
             }) {
                 Ok((handle, editor)) => {
                     let editor = editor.downgrade();
+                    let target = editor.clone();
+                    cx.spawn(async move |cx| {
+                        while let Ok(urls) = requests.recv().await {
+                            let result = handle.update(cx, |_, window, cx| {
+                                target.update(cx, |editor, cx| {
+                                    editor.open_from_finder(&urls, window, cx)
+                                })
+                            });
+                            if !matches!(result, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     handle
                         .update(cx, |_, window, cx| {
                             window.on_window_should_close(cx, move |window, cx| {
@@ -445,7 +465,7 @@ impl Editor {
             .children(
                 [
                     (Command::New, "新規", false),
-                    (Command::Open, "開く", false),
+                    (Command::Open(None), "開く", false),
                     (Command::Import, "JSON 取込", false),
                     (Command::Export, "JSON 書出", !has_project),
                     (Command::Save, "保存", !can_save),
@@ -453,14 +473,15 @@ impl Editor {
                 ]
                 .into_iter()
                 .map(|(command, label, unavailable)| {
+                    let primary = command == Command::Save;
                     let button = Button::new(label)
                         .label(label)
                         .small()
                         .disabled(disabled || unavailable)
                         .on_click(cx.listener(move |editor, _, window, cx| {
-                            editor.command(command, window, cx)
+                            editor.command(command.clone(), window, cx)
                         }));
-                    if command == Command::Save {
+                    if primary {
                         button.primary()
                     } else {
                         button.outline()
@@ -838,7 +859,7 @@ impl Render for Editor {
                 editor.command(Command::New, window, cx)
             }))
             .on_action(cx.listener(|editor, _: &OpenProject, window, cx| {
-                editor.command(Command::Open, window, cx)
+                editor.command(Command::Open(None), window, cx)
             }))
             .on_action(cx.listener(|editor, _: &SaveProject, window, cx| {
                 editor.command(Command::Save, window, cx)

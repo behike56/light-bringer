@@ -36,17 +36,14 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked
 
-      - name: Build release binary
-        run: cargo +stable build --release --locked
-
-      - name: Package release binary
-        run: zip -j "$RUNNER_TEMP/$RELEASE_ASSET" target/release/light-bringer
+      - name: Package and verify macOS app
+        run: APP_VERSION="${GITHUB_REF_NAME#v}" ./macos/package.sh
 
       - name: Upload release archive
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: desktop-macos-arm64
-          path: ${{ runner.temp }}/${{ env.RELEASE_ASSET }}
+          path: apps/desktop/target/macos/${{ env.RELEASE_ASSET }}
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -71,4 +68,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/release/$RELEASE_ASSET" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "Apple Silicon 用の Light Bringer.app です。アドホック署名版のため、Apple の公証は受けていません。macOS で起動が制限される場合があります。"

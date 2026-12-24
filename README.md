@@ -4,7 +4,11 @@
 
 ## macOS で起動する
 
-Rust の安定版と Xcode Command Line Tools を用意し、リポジトリのルートで実行します。
+Apple Silicon 搭載の Mac では、`light-bringer-macos-arm64.zip` を展開し、`Light Bringer.app` を「アプリケーション」にコピーして起動します。Finder から `.lbproj` をダブルクリックして開くこともできます。
+
+GitHub Release の自動ビルドはアドホック署名版です。Apple の公証を受けていないため、ダウンロードしたアプリの起動を macOS が制限する場合があります。[アプリの作成と公証の手順](docs/macos-distribution.md)
+
+ソースから起動する場合は、Rust の安定版と Xcode Command Line Tools を用意し、リポジトリのルートで実行します。
 
 ```sh
 cargo run --locked --manifest-path apps/desktop/Cargo.toml
