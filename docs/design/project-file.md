@@ -97,4 +97,4 @@ Light Bringer の標準プロジェクト形式を `.lbproj` とします。1つ
 
 保存ごとに ZIP 全体を書き直すため、保存時間と一時ディスク使用量はデータ量に応じて増えます。代表グラフの規模、保存時間の目標、展開サイズの上限は要確認です。
 
-Finder からのダブルクリック起動は、配布用 `.app` の整備時に扱います。`Info.plist` に独自の書類形式と `.lbproj` 拡張子を登録し、ファイルを開く通知をアプリの読み込み処理に渡します。 [Apple の書類形式定義ガイド](https://developer.apple.com/documentation/uniformtypeidentifiers/defining-file-and-data-types-for-your-app)
+配布用 `.app` の `Info.plist` で `.lbproj` を独自の書類形式として登録します。Finder が起動時または起動後に渡すファイル URL は1件ずつ受け付け、「開く」と同じ未保存確認と読み込み処理に渡します。`.sqlite` はアプリ内の「開く」から選択します。 [Apple の書類形式定義ガイド](https://developer.apple.com/documentation/uniformtypeidentifiers/defining-file-and-data-types-for-your-app)

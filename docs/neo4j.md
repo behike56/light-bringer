@@ -18,7 +18,7 @@ Neo4j 5.26 以降の Query API を、クライアントが信頼する証明書�
 
 運用時は公開用と閲覧用に別アカウントを割り当て、Neo4j 側で閲覧用の書き込みを禁止します。プロジェクトごとに閲覧者が異なる場合は、データベースやインスタンスの分離などでアクセスを制御します。以下の `project_id` は公開・検索を対象グラフに絞るための識別子です。 [Neo4j の組み込みロールと権限](https://neo4j.com/docs/operations-manual/current/authentication-authorization/built-in-roles/)
 
-リポジトリのルートで次を実行します。配布済みの実行ファイルを使う場合は、ビルドを省略して `lb` に実行ファイルのパスを指定します。`--url` と `--database` は利用する接続先に置き換えてください。
+リポジトリのルートで次を実行します。配布版を「アプリケーション」にコピーした場合は、冒頭の2行を `lb="/Applications/Light Bringer.app/Contents/MacOS/light-bringer"` に置き換えます。`--url` と `--database` は利用する接続先に置き換えてください。
 
 ```sh
 cargo build --locked --manifest-path apps/desktop/Cargo.toml

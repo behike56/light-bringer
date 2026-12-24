@@ -14,10 +14,10 @@ use crate::{
 
 use super::Editor;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Command {
     New,
-    Open,
+    Open(Option<PathBuf>),
     Import,
     Export,
     Save,
@@ -28,10 +28,15 @@ pub(super) enum Command {
 }
 
 impl Command {
-    fn leaves_project(self) -> bool {
+    fn leaves_project(&self) -> bool {
         matches!(
             self,
-            Self::New | Self::Open | Self::Import | Self::CloseProject | Self::Close | Self::Quit
+            Self::New
+                | Self::Open(_)
+                | Self::Import
+                | Self::CloseProject
+                | Self::Close
+                | Self::Quit
         )
     }
 }
@@ -46,7 +51,39 @@ enum Outcome {
     Quit,
 }
 
+fn finder_project(urls: &[String]) -> Result<PathBuf> {
+    let [url] = urls else {
+        anyhow::bail!("プロジェクトは1件ずつ開いてください");
+    };
+    let url = url::Url::parse(url)?;
+    anyhow::ensure!(url.scheme() == "file", "ファイル URL を指定してください");
+    let path = url
+        .to_file_path()
+        .map_err(|_| anyhow::anyhow!("ローカルファイルを選んでください"))?;
+    anyhow::ensure!(
+        has_extension(&path, "lbproj"),
+        "Finder では .lbproj を選んでください"
+    );
+    Ok(path)
+}
+
 impl Editor {
+    pub(super) fn open_from_finder(
+        &mut self,
+        urls: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            self.show_error("処理が終わってからもう一度開いてください", cx);
+            return;
+        }
+        match finder_project(urls) {
+            Ok(path) => self.command(Command::Open(Some(path)), window, cx),
+            Err(error) => self.show_error(error.to_string(), cx),
+        }
+    }
+
     pub(super) fn command(
         &mut self,
         command: Command,
@@ -237,10 +274,17 @@ async fn run_command(
             let (project, graph) = create_project(path, Graph::new(mode), cx).await?;
             Ok(Outcome::Opened(project, graph))
         }
-        Command::Open => {
-            let Some(path) = choose_file("プロジェクトを開く（.lbproj / .sqlite）", cx).await?
-            else {
-                return Ok(Outcome::Stay);
+        Command::Open(path) => {
+            let path = match path {
+                Some(path) => path,
+                None => {
+                    let Some(path) =
+                        choose_file("プロジェクトを開く（.lbproj / .sqlite）", cx).await?
+                    else {
+                        return Ok(Outcome::Stay);
+                    };
+                    path
+                }
             };
             cx.background_executor()
                 .spawn(async move {
@@ -754,5 +798,65 @@ mod tests {
         cx.update(|cx| assert!(editor.read(cx).project.is_none()));
         assert_eq!(fs::read(&path).unwrap(), saved_bytes);
         assert_eq!(ProjectFile::open(&path).unwrap().1, saved);
+    }
+
+    #[gpui_kit::test]
+    async fn finder_opens_a_project_and_respects_cancel(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("注文 #1.lbproj");
+        ProjectFile::create(&path, &Graph::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        let open = |cx: &mut TestAppContext, path: &std::path::Path| {
+            let url = url::Url::from_file_path(path).unwrap().to_string();
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        editor.update(cx, |editor, cx| editor.open_from_finder(&[url], window, cx));
+                    })
+                    .unwrap();
+            });
+            cx.run_until_parked();
+        };
+        open(cx, &path);
+        cx.wait_for(window, Duration::from_secs(4), |_, cx| {
+            !editor.read(cx).busy
+        })
+        .await;
+        cx.update(|cx| {
+            assert_eq!(
+                editor.read(cx).project.as_ref().unwrap().path(),
+                path.canonicalize().unwrap()
+            );
+            window
+                .update(cx, |_, window, cx| {
+                    window.click("add-node", cx);
+                    window.input("未保存", cx);
+                })
+                .unwrap();
+        });
+        open(cx, &directory.path().join("other.lbproj"));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("キャンセル");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let editor = editor.read(cx);
+            assert!(editor.has_changes(cx));
+            assert!(!editor.busy);
+            assert!(editor.error.is_none());
+        });
+    }
+
+    #[test]
+    fn finder_requires_one_local_project() {
+        use super::finder_project;
+        for url in [
+            "https://example.com/x.lbproj",
+            "custom:/x.lbproj",
+            "file://host/x.lbproj",
+            "file:///tmp/x.sqlite",
+        ] {
+            assert!(finder_project(&[url.into()]).is_err());
+        }
+        assert!(finder_project(&["file:///a.lbproj".into(), "file:///b.lbproj".into()]).is_err());
     }
 }
