@@ -188,6 +188,8 @@ impl Editor {
         let bounds = Rc::clone(&self.viewport.bounds);
         let percent = format!("{:.0}%", self.viewport.transform.scale * 100.0);
         div()
+            .id("graph-canvas")
+            .test_support()
             .flex_1()
             .min_h_0()
             .min_w_0()
