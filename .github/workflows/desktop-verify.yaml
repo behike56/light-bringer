@@ -69,5 +69,5 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked
 
-      - name: Build desktop app
-        run: cargo +stable build --locked
+      - name: Package and verify macOS app
+        run: ./macos/package.sh --debug

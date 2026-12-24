@@ -4064,6 +4064,7 @@ name = "light-bringer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "clap",
  "gpui-kit",
  "libc",
@@ -4073,6 +4074,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "url",
  "uuid",
  "zip",
 ]

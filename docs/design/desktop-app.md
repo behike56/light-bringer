@@ -163,7 +163,7 @@ SQLite のスキーマバージョンを `user_version` で管理します。対
 
 ### 要確認
 
-- 最小対応 macOS と対象CPU、アプリの配布方法。
+- 最小対応 macOS と Intel Mac への対応要否。現在は [Apple Silicon 向けのアプリを ZIP で配布](../macos-distribution.md)します。
 - 想定するノード数・エッジ数と、測定に使う代表データ。
 - 同一プロジェクトの同時編集を防ぐファイルロックの方式。
 
