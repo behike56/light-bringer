@@ -4,14 +4,24 @@ use std::{
     rc::Rc,
 };
 
+use anyhow::Context as _;
 use gpui_kit::{
-    component::{ActiveTheme, Disableable, Sizable, button::Button, label::Label},
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::Button,
+        label::Label,
+        menu::{DropdownMenu, PopupMenuItem},
+    },
     *,
 };
 
 use crate::graph::{CardKind, Edge, Graph, Position, ProjectMode, card_label};
 
-use super::{Editor, Selection, alignment::MOVE_THRESHOLD};
+use super::{
+    Editor, Selection,
+    alignment::MOVE_THRESHOLD,
+    display_settings::{CanvasBackground, DisplaySettings},
+};
 
 const NODE_WIDTH: f64 = 156.0;
 const NODE_HEIGHT: f64 = 44.0;
@@ -250,8 +260,57 @@ impl Editor {
                                     cx.notify();
                                 }
                             })),
-                    ),
+                    )
+                    .child(self.background_menu(cx)),
             )
+    }
+
+    fn background_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let editor = cx.entity().downgrade();
+        let selected = self.display_settings.canvas_background;
+        Button::new("canvas-background")
+            .label("背景")
+            .small()
+            .outline()
+            .disabled(self.busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, background) in [
+                    ("ドット", CanvasBackground::Dots),
+                    ("方眼", CanvasBackground::Grid),
+                    ("無地", CanvasBackground::Plain),
+                ] {
+                    let editor = editor.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(background == selected)
+                            .on_click(move |_, _, cx| {
+                                editor
+                                    .update(cx, |editor, cx| editor.set_background(background, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn set_background(&mut self, background: CanvasBackground, cx: &mut Context<Self>) {
+        let settings = DisplaySettings {
+            canvas_background: background,
+        };
+        let saved = self
+            .display_settings_path
+            .as_deref()
+            .context("表示設定の保存先を取得できません")
+            .and_then(|path| settings.save(path));
+        match saved {
+            Ok(()) => {
+                self.display_settings = settings;
+                self.error = None;
+                cx.notify();
+            }
+            Err(error) => self.show_error(format!("背景を変更できません。{error:#}"), cx),
+        }
     }
 
     fn zoom_button(
@@ -426,6 +485,7 @@ impl Editor {
 struct Scene {
     mode: ProjectMode,
     transform: Transform,
+    background: CanvasBackground,
     nodes: Vec<CanvasNode>,
     edges: Vec<CanvasEdge>,
     selection_box: Option<Bounds<f64>>,
@@ -493,6 +553,7 @@ impl Scene {
         Self {
             mode,
             transform,
+            background: editor.display_settings.canvas_background,
             nodes,
             edges,
             selection_box: match viewport.drag {
@@ -711,8 +772,56 @@ fn legend(cx: &App) -> impl IntoElement {
         )
 }
 
+fn draw_background(scene: &Scene, bounds: Bounds<Pixels>, foreground: Hsla, window: &mut Window) {
+    const SPACING: f64 = 28.0;
+    let origin = bounds.origin;
+    let start_x = scene.transform.pan.x.rem_euclid(SPACING);
+    let start_y = scene.transform.pan.y.rem_euclid(SPACING);
+    let mut x = start_x;
+    match scene.background {
+        CanvasBackground::Dots => {
+            let color = foreground.opacity(0.2);
+            while px(x as f32) < bounds.size.width {
+                let mut y = start_y;
+                while px(y as f32) < bounds.size.height {
+                    window.paint_quad(fill(
+                        Bounds::new(origin + pixel(point(x, y)), size(px(1.4), px(1.4))),
+                        color,
+                    ));
+                    y += SPACING;
+                }
+                x += SPACING;
+            }
+        }
+        CanvasBackground::Grid => {
+            let color = foreground.opacity(0.12);
+            while px(x as f32) < bounds.size.width {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        origin + pixel(point(x, 0.0)),
+                        size(px(1.), bounds.size.height),
+                    ),
+                    color,
+                ));
+                x += SPACING;
+            }
+            let mut y = start_y;
+            while px(y as f32) < bounds.size.height {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        origin + pixel(point(0.0, y)),
+                        size(bounds.size.width, px(1.)),
+                    ),
+                    color,
+                ));
+                y += SPACING;
+            }
+        }
+        CanvasBackground::Plain => {}
+    }
+}
+
 fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let grid_color = cx.theme().muted_foreground.opacity(0.2);
     let edge_color = cx.theme().muted_foreground;
     let node_color = cx.theme().background;
     let text_color = cx.theme().foreground;
@@ -722,19 +831,7 @@ fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &m
     let origin = bounds.origin;
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        let spacing = 28.0;
-        let mut x = scene.transform.pan.x.rem_euclid(spacing);
-        while px(x as f32) < bounds.size.width {
-            let mut y = scene.transform.pan.y.rem_euclid(spacing);
-            while px(y as f32) < bounds.size.height {
-                window.paint_quad(fill(
-                    Bounds::new(origin + pixel(point(x, y)), size(px(1.4), px(1.4))),
-                    grid_color,
-                ));
-                y += spacing;
-            }
-            x += spacing;
-        }
+        draw_background(scene, bounds, edge_color, window);
 
         for edge in &scene.edges {
             let [_, _, b, end] = edge.curve.0;
@@ -997,6 +1094,130 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn switches_and_restores_the_canvas_background(cx: &mut gpui_kit::TestAppContext) {
+        use std::{path::Path, time::Duration};
+
+        use gpui_kit::{
+            AppContext, Bounds, WindowBounds, WindowOptions, px, size,
+            test::{TestAppContextExt, TestWindowExt},
+        };
+
+        use super::{CanvasBackground, DisplaySettings, Editor, Scene};
+        use crate::{graph::Graph, project::ProjectFile};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings/display-settings.json");
+        let first = directory.path().join("first.lbproj");
+        let second = directory.path().join("second.lbproj");
+        for path in [&first, &second] {
+            drop(ProjectFile::create(path, &Graph::default()).unwrap());
+        }
+        let (window, editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1240.), px(780.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                cx.new(|cx| Editor::new(focus, Some(settings_path.clone()), cx))
+            })
+            .unwrap()
+        });
+        let open = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| window.click("開く", cx))
+                    .unwrap();
+            });
+            cx.run_until_parked();
+            cx.simulate_path_prompt_response(|_| Some(vec![path.to_path_buf()]));
+        };
+
+        open(cx, &first);
+        let timeout = Duration::from_secs(4);
+        cx.wait_for(window, timeout, |_, cx| {
+            editor.read(cx).project.is_some() && !editor.read(cx).busy
+        })
+        .await;
+        let zoomed = cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let state = editor.read(cx);
+                    assert_eq!(
+                        Scene::new(state, state.viewport.bounds.get()).background,
+                        CanvasBackground::Dots
+                    );
+                    assert!(!settings_path.exists());
+                    window.click("zoom-in", cx);
+                    editor.read(cx).viewport.transform
+                })
+                .unwrap()
+        });
+        assert!(zoomed.scale > 1.0);
+        for (steps, background) in [
+            (2, CanvasBackground::Grid),
+            (1, CanvasBackground::Dots),
+            (3, CanvasBackground::Plain),
+        ] {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        window.click("canvas-background", cx);
+                        assert!(window.try_find("popup-menu").is_some(), "{background:?}");
+                        for _ in 0..steps {
+                            window.press("down", cx);
+                        }
+                        window.press("enter", cx);
+                    })
+                    .unwrap();
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let state = editor.read(cx);
+                let scene = Scene::new(state, state.viewport.bounds.get());
+                assert_eq!(scene.background, background);
+                assert_eq!(scene.transform.scale, zoomed.scale);
+                assert_eq!(scene.transform.pan, zoomed.pan);
+                assert!(!state.has_changes(cx));
+                assert_eq!(
+                    DisplaySettings::load(&settings_path)
+                        .unwrap()
+                        .canvas_background,
+                    background
+                );
+            });
+        }
+        open(cx, &second);
+        let second = second.canonicalize().unwrap();
+        cx.wait_for(window, timeout, |_, cx| {
+            let state = editor.read(cx);
+            !state.busy
+                && state
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project.path() == second)
+        })
+        .await;
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert_eq!(
+                Scene::new(state, state.viewport.bounds.get()).background,
+                CanvasBackground::Plain
+            );
+            let restarted = Editor::new(cx.focus_handle(), Some(settings_path), cx);
+            assert_eq!(
+                restarted.display_settings.canvas_background,
+                CanvasBackground::Plain
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     async fn selects_aligns_and_undoes_cards_through_the_canvas_and_save(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -1055,7 +1276,7 @@ mod tests {
             };
             gpui_kit::open_window(options, cx, |_, cx| {
                 let focus = cx.focus_handle();
-                cx.new(|cx| Editor::new(focus, cx))
+                cx.new(|cx| Editor::new(focus, None, cx))
             })
             .unwrap()
         });
@@ -1268,7 +1489,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |_, cx| {
-                let mut editor = Editor::new(cx.focus_handle(), cx);
+                let mut editor = Editor::new(cx.focus_handle(), None, cx);
                 editor.project = Some(project.clone());
                 cx.new(|_| editor)
             })
@@ -1381,7 +1602,7 @@ mod tests {
             };
             gpui_kit::open_window(options, cx, |_, cx| {
                 let focus = cx.focus_handle();
-                cx.new(|cx| Editor::new(focus, cx))
+                cx.new(|cx| Editor::new(focus, None, cx))
             })
             .unwrap()
         });

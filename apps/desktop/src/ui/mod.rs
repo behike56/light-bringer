@@ -1,10 +1,12 @@
 mod alignment;
 mod canvas;
+mod display_settings;
 mod files;
 mod form;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -26,7 +28,10 @@ use crate::{
     project::ProjectFile,
 };
 
-use self::{alignment::AlignmentChange, canvas::Viewport, files::Command, form::Form};
+use self::{
+    alignment::AlignmentChange, canvas::Viewport, display_settings::DisplaySettings,
+    files::Command, form::Form,
+};
 
 gpui_kit::actions!(
     light_bringer,
@@ -57,6 +62,8 @@ struct Editor {
     form: Option<Form>,
     multi_selection: BTreeSet<Uuid>,
     viewport: Viewport,
+    display_settings: DisplaySettings,
+    display_settings_path: Option<PathBuf>,
     alignment_change: Option<AlignmentChange>,
     saved_positions: BTreeMap<Uuid, Position>,
     positions_dirty: bool,
@@ -127,7 +134,7 @@ pub fn run() {
             match open_window(options, cx, |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.new(|cx| Editor::new(focus, cx))
+                cx.new(|cx| Editor::new(focus, DisplaySettings::path(), cx))
             }) {
                 Ok((handle, editor)) => {
                     let editor = editor.downgrade();
@@ -171,7 +178,20 @@ pub fn run() {
 }
 
 impl Editor {
-    fn new(focus: FocusHandle, cx: &App) -> Self {
+    fn new(focus: FocusHandle, display_settings_path: Option<PathBuf>, cx: &App) -> Self {
+        let (display_settings, error) = match display_settings_path
+            .as_deref()
+            .map(DisplaySettings::load)
+            .transpose()
+        {
+            Ok(settings) => (settings.unwrap_or_default(), None),
+            Err(error) => (
+                DisplaySettings::default(),
+                Some(format!(
+                    "表示設定を読み込めません。背景はドットで表示します。{error:#}"
+                )),
+            ),
+        };
         Self {
             focus,
             canvas_focus: cx.focus_handle(),
@@ -180,13 +200,15 @@ impl Editor {
             form: None,
             multi_selection: BTreeSet::new(),
             viewport: Viewport::default(),
+            display_settings,
+            display_settings_path,
             alignment_change: None,
             saved_positions: BTreeMap::new(),
             positions_dirty: false,
             content_dirty: false,
             busy: false,
             status: None,
-            error: None,
+            error,
         }
     }
 
