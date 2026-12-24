@@ -449,7 +449,7 @@ mod tests {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.new(|cx| Editor::new(focus, cx))
+                cx.new(|cx| Editor::new(focus, None, cx))
             })
             .unwrap()
         })
