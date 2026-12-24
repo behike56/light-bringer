@@ -477,6 +477,59 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn toggles_panels_independently_and_keeps_the_detail_draft(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("panels.lbproj");
+        ProjectFile::create(&path, &Graph::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        click(cx, window, "開く");
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        cx.wait_for(window, Duration::from_secs(4), |_, cx| {
+            let state = editor.read(cx);
+            state.project.is_some() && !state.busy
+        })
+        .await;
+
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let expanded_width = window.find("graph-canvas").bounds().size.width;
+                    window.click("toggle-inspector", cx);
+                    let inspector_closed_width = window.find("graph-canvas").bounds().size.width;
+                    assert!(inspector_closed_width > expanded_width);
+                    window.click("add-node", cx);
+                    window.input("注文", cx);
+                    assert!(window.try_find("apply").is_some());
+
+                    window.click("toggle-sidebar", cx);
+                    assert!(window.try_find("add-node").is_none());
+                    assert!(window.try_find("apply").is_some());
+                    let sidebar_closed_width = window.find("graph-canvas").bounds().size.width;
+                    assert!(sidebar_closed_width > expanded_width);
+
+                    window.click("toggle-inspector", cx);
+                    assert!(window.try_find("add-node").is_none());
+                    assert!(window.try_find("apply").is_none());
+                    assert!(editor.read(cx).has_changes(cx));
+
+                    window.click("toggle-sidebar", cx);
+                    assert!(window.try_find("add-node").is_some());
+                    assert!(window.try_find("apply").is_none());
+
+                    window.click("toggle-inspector", cx);
+                    assert_eq!(
+                        window.find("graph-canvas").bounds().size.width,
+                        expanded_width
+                    );
+                    window.click("apply", cx);
+                    let graph = &editor.read(cx).graph;
+                    assert_eq!(graph.nodes().values().next().unwrap().name, "注文");
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
     async fn creates_exports_imports_and_reopens_projects_from_the_toolbar(
         cx: &mut TestAppContext,
     ) {

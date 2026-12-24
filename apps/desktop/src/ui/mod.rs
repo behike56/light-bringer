@@ -12,7 +12,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable,
+        ActiveTheme, Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
         label::Label,
@@ -57,6 +57,9 @@ enum Selection {
 struct Editor {
     focus: FocusHandle,
     canvas_focus: FocusHandle,
+    inspector_focus: FocusHandle,
+    sidebar_visible: bool,
+    inspector_visible: bool,
     project: Option<Arc<ProjectFile>>,
     graph: Graph,
     form: Option<Form>,
@@ -195,6 +198,9 @@ impl Editor {
         Self {
             focus,
             canvas_focus: cx.focus_handle(),
+            inspector_focus: cx.focus_handle(),
+            sidebar_visible: true,
+            inspector_visible: true,
             project: None,
             graph: Graph::default(),
             form: None,
@@ -309,6 +315,9 @@ impl Editor {
         }
         if self.selection() == selection && self.multi_selection == cards {
             return true;
+        }
+        if new {
+            self.inspector_visible = true;
         }
         if self.form.as_ref().is_some_and(|form| form.dirty(cx)) {
             self.show_error("詳細フォームの入力を反映するか、取り消してください", cx);
@@ -472,17 +481,45 @@ impl Editor {
                     .child(name),
             )
             .when(has_project, |toolbar| {
-                toolbar.child(
-                    Button::new("switch-mode")
-                        .label(format!("{} ⇄", mode.label()))
-                        .tooltip(format!("{}に切り替え", next_mode.label()))
-                        .small()
-                        .outline()
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |editor, _, window, cx| {
-                            editor.switch_mode(next_mode, window, cx);
+                toolbar
+                    .child(
+                        Self::panel_toggle(
+                            "toggle-sidebar",
+                            if mode == ProjectMode::Ddd {
+                                "カード"
+                            } else {
+                                "ノード"
+                            },
+                            self.sidebar_visible,
+                        )
+                        .on_click(cx.listener(|editor, _, _, cx| {
+                            editor.sidebar_visible = !editor.sidebar_visible;
+                            cx.notify();
                         })),
-                )
+                    )
+                    .child(
+                        Self::panel_toggle("toggle-inspector", "詳細", self.inspector_visible)
+                            .on_click(cx.listener(|editor, _, window, cx| {
+                                editor.inspector_visible = !editor.inspector_visible;
+                                if !editor.inspector_visible
+                                    && editor.inspector_focus.contains_focused(window, cx)
+                                {
+                                    editor.focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("switch-mode")
+                            .label(format!("{} ⇄", mode.label()))
+                            .tooltip(format!("{}に切り替え", next_mode.label()))
+                            .small()
+                            .outline()
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |editor, _, window, cx| {
+                                editor.switch_mode(next_mode, window, cx);
+                            })),
+                    )
             })
             .children(
                 [
@@ -510,6 +547,17 @@ impl Editor {
                     }
                 }),
             )
+    }
+
+    fn panel_toggle(id: &'static str, label: &'static str, visible: bool) -> Button {
+        let action = if visible { "閉じる" } else { "開く" };
+        Button::new(id)
+            .label(label)
+            .small()
+            .outline()
+            .selected(visible)
+            .toggled(visible)
+            .tooltip(format!("{label}を{action}"))
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -690,6 +738,7 @@ impl Editor {
 
     fn inspector(&self, cx: &Context<Self>) -> impl IntoElement {
         let pane = div()
+            .track_focus(&self.inspector_focus)
             .w(px(284.))
             .flex_shrink_0()
             .min_h_0()
@@ -837,9 +886,11 @@ impl Render for Editor {
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.sidebar(cx))
+                .when(self.sidebar_visible, |body| body.child(self.sidebar(cx)))
                 .child(self.canvas(cx))
-                .child(self.inspector(cx))
+                .when(self.inspector_visible, |body| {
+                    body.child(self.inspector(cx))
+                })
         } else {
             div()
                 .flex()
