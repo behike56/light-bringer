@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     graph::{Graph, Position, ProjectMode, card_label},
-    project::ProjectFile,
+    project::{CanvasView, ProjectFile},
 };
 
 use self::{
@@ -69,6 +69,7 @@ struct Editor {
     display_settings_path: Option<PathBuf>,
     alignment_change: Option<AlignmentChange>,
     saved_positions: BTreeMap<Uuid, Position>,
+    saved_canvas_view: CanvasView,
     positions_dirty: bool,
     content_dirty: bool,
     busy: bool,
@@ -210,6 +211,7 @@ impl Editor {
             display_settings_path,
             alignment_change: None,
             saved_positions: BTreeMap::new(),
+            saved_canvas_view: CanvasView::default(),
             positions_dirty: false,
             content_dirty: false,
             busy: false,
@@ -254,16 +256,19 @@ impl Editor {
         self.positions_dirty = self.graph.positions() != &self.saved_positions;
     }
 
-    fn mark_saved(&mut self, graph: &Graph) {
+    fn mark_saved(&mut self, graph: &Graph, view: CanvasView) {
         self.saved_positions.clone_from(graph.positions());
+        self.saved_canvas_view = view;
         self.refresh_positions_dirty();
         self.content_dirty = false;
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        self.project
-            .as_ref()
-            .is_some_and(|project| self.has_changes(cx) || project.needs_upgrade())
+        self.project.as_ref().is_some_and(|project| {
+            self.has_changes(cx)
+                || self.viewport.view() != self.saved_canvas_view
+                || project.needs_upgrade()
+        })
     }
 
     fn select(

@@ -352,7 +352,7 @@ fn read_source(path: &Path) -> Result<(u32, Graph)> {
     if project::has_extension(path, "json") {
         exchange::read_snapshot(path)
     } else if project::has_extension(path, "sqlite") {
-        storage::read_snapshot(path)
+        storage::read_snapshot(path).map(|(version, graph, _)| (version, graph))
     } else if project::has_extension(path, "lbproj") {
         project::read_container_snapshot(path)
     } else {

@@ -15,7 +15,10 @@ use gpui_kit::{
     *,
 };
 
-use crate::graph::{CardKind, Edge, Graph, Position, ProjectMode, card_label};
+use crate::{
+    graph::{CardKind, Edge, Graph, Position, ProjectMode, card_label},
+    project::CanvasView,
+};
 
 use super::{
     Editor, Selection,
@@ -26,8 +29,6 @@ use super::{
 const NODE_WIDTH: f64 = 156.0;
 const NODE_HEIGHT: f64 = 44.0;
 const CARD_HEIGHT: f64 = 78.0;
-const ZOOM_MIN: f64 = 0.2;
-const ZOOM_MAX: f64 = 3.0;
 
 type Coord = Point<f64>;
 
@@ -90,14 +91,25 @@ impl Transform {
 
     fn zoom(&mut self, anchor: Coord, factor: f64) {
         let world = self.unproject(anchor);
-        self.scale = (self.scale * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.scale = (self.scale * factor).clamp(CanvasView::MIN_ZOOM, CanvasView::MAX_ZOOM);
         self.pan = anchor - world * self.scale;
     }
 }
 
 impl Viewport {
-    pub(super) fn reset(&mut self) {
-        self.transform = Transform::default();
+    pub(super) fn view(&self) -> CanvasView {
+        CanvasView {
+            pan_x: self.transform.pan.x,
+            pan_y: self.transform.pan.y,
+            zoom: self.transform.scale,
+        }
+    }
+
+    pub(super) fn restore(&mut self, view: CanvasView) {
+        self.transform = Transform {
+            pan: point(view.pan_x, view.pan_y),
+            scale: view.zoom,
+        };
         self.drag = None;
     }
 
@@ -258,7 +270,7 @@ impl Editor {
                             .disabled(self.busy)
                             .on_click(cx.listener(|editor, _, _, cx| {
                                 if !editor.busy {
-                                    editor.viewport.reset();
+                                    editor.viewport.restore(CanvasView::default());
                                     cx.notify();
                                 }
                             })),
@@ -1053,7 +1065,8 @@ fn coord(p: Point<Pixels>) -> Coord {
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_HEIGHT, NODE_HEIGHT, NODE_WIDTH, ProjectMode, Transform, node_boundary, node_half_size,
+        CARD_HEIGHT, CanvasView, NODE_HEIGHT, NODE_WIDTH, ProjectMode, Transform, node_boundary,
+        node_half_size,
     };
     use gpui_kit::point;
 
@@ -1112,7 +1125,7 @@ mod tests {
         let first = directory.path().join("first.lbproj");
         let second = directory.path().join("second.lbproj");
         for path in [&first, &second] {
-            drop(ProjectFile::create(path, &Graph::default()).unwrap());
+            drop(ProjectFile::create(path, &Graph::default(), CanvasView::default()).unwrap());
         }
         let (window, editor) = cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1266,7 +1279,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        drop(ProjectFile::create(&path, &original).unwrap());
+        drop(ProjectFile::create(&path, &original, CanvasView::default()).unwrap());
         let (window, editor) = cx.update(|cx| {
             gpui_kit::init(cx);
             let options = WindowOptions {
@@ -1480,7 +1493,8 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orders.lbproj");
-        let project = Arc::new(ProjectFile::create(&path, &Graph::default()).unwrap());
+        let project =
+            Arc::new(ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap());
         let (window, editor) = cx.update(|cx| {
             gpui_kit::init(cx);
             let options = WindowOptions {
@@ -1571,7 +1585,7 @@ mod tests {
             assert!(state.error.is_none(), "{:?}", state.error);
             assert!(!state.has_changes(cx));
         });
-        let graph = project.reload().unwrap();
+        let graph = project.reload().unwrap().0;
         assert_eq!(graph.nodes()[&order_id].name, "注文");
         assert_eq!(graph.edges().values().next().unwrap().label, "含む");
         assert!(graph.positions()[&order_id].y > original.y);
@@ -1744,7 +1758,7 @@ mod tests {
         let saved = cx.update(|cx| {
             let editor = editor.read(cx);
             assert!(!editor.has_changes(cx));
-            let saved = editor.project.as_ref().unwrap().reload().unwrap();
+            let saved = editor.project.as_ref().unwrap().reload().unwrap().0;
             assert_eq!(saved, editor.graph);
             saved
         });
@@ -1768,7 +1782,10 @@ mod tests {
         cx.update(|cx| {
             let editor = editor.read(cx);
             assert!(!editor.has_changes(cx));
-            assert_eq!(editor.project.as_ref().unwrap().reload().unwrap(), expected);
+            assert_eq!(
+                editor.project.as_ref().unwrap().reload().unwrap().0,
+                expected
+            );
         });
         cx.update(|cx| {
             window

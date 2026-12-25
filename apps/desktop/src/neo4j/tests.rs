@@ -13,7 +13,7 @@ fn source_formats_produce_the_same_snapshot_without_opening_an_editing_session()
     let container = dir.path().join("orders.lbproj");
     let sqlite = dir.path().join("orders.sqlite");
     let json = dir.path().join("orders.json");
-    let project = project::ProjectFile::create(&container, &graph)?;
+    let project = project::ProjectFile::create(&container, &graph, Default::default())?;
     let before = fs::read(&container)?;
 
     let legacy_json = legacy_fixture(&sqlite, &graph)?;

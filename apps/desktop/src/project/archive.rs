@@ -16,6 +16,8 @@ use zip::{
 
 use crate::{exchange, graph::Graph, storage};
 
+use super::CanvasView;
+
 const FORMAT: &str = "light-bringer-project";
 const VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
@@ -32,7 +34,7 @@ struct Manifest {
     container_version: u32,
 }
 
-pub(super) fn read(file: &mut File) -> Result<(u32, Graph)> {
+pub(super) fn read(file: &mut File) -> Result<(u32, Graph, CanvasView)> {
     let mut reader = BufReader::new(file);
     let config = Config {
         archive_offset: ArchiveOffset::Known(0),
@@ -115,7 +117,7 @@ pub(super) fn read(file: &mut File) -> Result<(u32, Graph)> {
             .with_context(|| format!("{name} を書き込めません"))?;
     }
 
-    let (sqlite_version, sqlite) = storage::read_snapshot(&directory.path().join(DATABASE))
+    let (sqlite_version, sqlite, view) = storage::read_snapshot(&directory.path().join(DATABASE))
         .context("project.sqlite を読み込めません")?;
     let (json_version, json) = exchange::read_snapshot(&directory.path().join(GRAPH))
         .context("graph.json を読み込めません")?;
@@ -139,7 +141,7 @@ pub(super) fn read(file: &mut File) -> Result<(u32, Graph)> {
         sqlite.positions() == json.positions(),
         "project.sqlite と graph.json の node_positions が一致しません"
     );
-    Ok((sqlite_version, sqlite))
+    Ok((sqlite_version, sqlite, view))
 }
 
 fn extract(
@@ -169,10 +171,10 @@ fn extract(
     Ok(())
 }
 
-pub(super) fn prepare(parent: &Path, graph: &Graph) -> Result<NamedTempFile> {
+pub(super) fn prepare(parent: &Path, graph: &Graph, view: CanvasView) -> Result<NamedTempFile> {
     let directory = tempdir().context("保存用の一時フォルダを作成できません")?;
     let database = directory.path().join(DATABASE);
-    storage::write_snapshot(&database, graph).context("project.sqlite を作成できません")?;
+    storage::write_snapshot(&database, graph, view).context("project.sqlite を作成できません")?;
 
     let graph_path = directory.path().join(GRAPH);
     let mut json =
@@ -300,7 +302,7 @@ mod tests {
     fn validates_all_versions_and_graph_consistency() -> Result<()> {
         let dir = tempdir()?;
         let db_path = dir.path().join(DATABASE);
-        storage::write_snapshot(&db_path, &Graph::default())?;
+        storage::write_snapshot(&db_path, &Graph::default(), CanvasView::default())?;
         let sqlite = std::fs::read(&db_path)?;
         let manifest_v2 = br#"{"format":"light-bringer-project","container_version":2}"#;
         let manifest_other = br#"{"format":"other-project","container_version":1}"#;
@@ -368,13 +370,14 @@ mod tests {
             (GRAPH, &legacy_json),
         ])?;
         std::fs::write(&path, &bytes)?;
-        let (project, mut graph) = ProjectFile::open(&path)?;
+        let (project, mut graph, view) = ProjectFile::open(&path)?;
+        assert_eq!(view, CanvasView::default());
         assert_eq!(graph, expected);
         assert_eq!(std::fs::read(&path)?, bytes);
 
         graph.set_mode(ProjectMode::Ddd);
-        project.save(&graph)?;
-        assert_eq!(project.reload()?, graph);
+        project.save(&graph, view)?;
+        assert_eq!(project.reload()?, (graph.clone(), view));
         let mut zip = ZipArchive::new(File::open(path)?)?;
         for entry in [DATABASE, GRAPH] {
             let mut output = File::create(dir.path().join(entry))?;
@@ -382,7 +385,7 @@ mod tests {
         }
         assert_eq!(
             storage::read_snapshot(&dir.path().join(DATABASE))?,
-            (2, graph.clone())
+            (2, graph.clone(), view)
         );
         assert_eq!(
             exchange::read_snapshot(&dir.path().join(GRAPH))?,
@@ -438,7 +441,7 @@ mod tests {
         let dir = tempdir()?;
         let database = dir.path().join(DATABASE);
         let graph = dir.path().join(GRAPH);
-        storage::write_snapshot(&database, &Graph::default())?;
+        storage::write_snapshot(&database, &Graph::default(), CanvasView::default())?;
         std::fs::write(&graph, EMPTY_GRAPH)?;
         let error = write_archive(FailingWriter, &database, &graph).unwrap_err();
         assert!(format!("{error:#}").contains("simulated disk write failure"));

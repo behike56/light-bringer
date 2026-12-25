@@ -9,7 +9,7 @@ use gpui_kit::*;
 use crate::{
     exchange,
     graph::{Graph, ProjectMode},
-    project::{ProjectFile, has_extension},
+    project::{CanvasView, ProjectFile, has_extension},
 };
 
 use super::Editor;
@@ -43,9 +43,9 @@ impl Command {
 
 enum Outcome {
     Stay,
-    SavedAs(Arc<ProjectFile>, Graph),
+    SavedAs(Arc<ProjectFile>, Graph, CanvasView),
     Exported,
-    Opened(Arc<ProjectFile>, Graph),
+    Opened(Arc<ProjectFile>, Graph, CanvasView),
     ProjectClosed,
     Close,
     Quit,
@@ -145,6 +145,7 @@ impl Editor {
                                 editor.viewport = Default::default();
                                 editor.alignment_change = None;
                                 editor.saved_positions.clear();
+                                editor.saved_canvas_view = CanvasView::default();
                                 editor.positions_dirty = false;
                                 editor.content_dirty = false;
                                 editor.status = None;
@@ -154,8 +155,8 @@ impl Editor {
                             }
                             Ok(Outcome::Close) => window.remove_window(),
                             Ok(Outcome::Quit) => cx.quit(),
-                            Ok(Outcome::SavedAs(project, graph)) => {
-                                editor.mark_saved(&graph);
+                            Ok(Outcome::SavedAs(project, graph, view)) => {
+                                editor.mark_saved(&graph, view);
                                 editor.status = Some("別名で保存しました".to_owned());
                                 editor.set_project(project, window);
                             }
@@ -163,7 +164,7 @@ impl Editor {
                                 editor.status =
                                     Some("保存済みのグラフを JSON に書き出しました".to_owned());
                             }
-                            Ok(Outcome::Opened(project, mut graph)) => {
+                            Ok(Outcome::Opened(project, mut graph, view)) => {
                                 editor.saved_positions.clone_from(graph.positions());
                                 graph.place_unpositioned();
                                 editor.graph = graph;
@@ -172,7 +173,8 @@ impl Editor {
                                 editor.form = None;
                                 editor.multi_selection.clear();
                                 editor.alignment_change = None;
-                                editor.viewport.reset();
+                                editor.viewport.restore(view);
+                                editor.saved_canvas_view = view;
                                 editor.status = None;
                                 editor.set_project(project, window);
                                 editor.focus.focus(window, cx);
@@ -203,7 +205,7 @@ impl Editor {
 fn capture_snapshot(
     editor: &WeakEntity<Editor>,
     cx: &mut AsyncWindowContext,
-) -> Result<(Arc<ProjectFile>, Graph)> {
+) -> Result<(Arc<ProjectFile>, Graph, CanvasView)> {
     cx.update(|window, cx| {
         editor.update(cx, |editor, cx| -> Result<_> {
             editor.apply_form(window, cx)?;
@@ -211,24 +213,24 @@ fn capture_snapshot(
                 .project
                 .clone()
                 .context("プロジェクトを開いてください")?;
-            Ok((project, editor.graph.clone()))
+            Ok((project, editor.graph.clone(), editor.viewport.view()))
         })
     })??
 }
 
 async fn save(editor: &WeakEntity<Editor>, cx: &mut AsyncWindowContext) -> Result<()> {
-    let (project, graph) = capture_snapshot(editor, cx)?;
+    let (project, graph, view) = capture_snapshot(editor, cx)?;
     let saved_graph = cx
         .background_executor()
         .spawn(async move {
             project
-                .save(&graph)
+                .save(&graph, view)
                 .context("プロジェクトの保存に失敗しました")?;
             Ok::<_, anyhow::Error>(graph)
         })
         .await?;
     editor.update(cx, |editor, cx| {
-        editor.mark_saved(&saved_graph);
+        editor.mark_saved(&saved_graph, view);
         editor.status = Some("保存しました".to_owned());
         cx.notify();
     })?;
@@ -271,8 +273,9 @@ async fn run_command(
             else {
                 return Ok(Outcome::Stay);
             };
-            let (project, graph) = create_project(path, Graph::new(mode), cx).await?;
-            Ok(Outcome::Opened(project, graph))
+            let view = CanvasView::default();
+            let (project, graph) = create_project(path, Graph::new(mode), view, cx).await?;
+            Ok(Outcome::Opened(project, graph, view))
         }
         Command::Open(path) => {
             let path = match path {
@@ -291,12 +294,13 @@ async fn run_command(
                     if let Some(project) = project
                         && project.matches_path(&path)
                     {
-                        let graph = project.reload().context("プロジェクトを読み直せません")?;
-                        return Ok(Outcome::Opened(project, graph));
+                        let (graph, view) =
+                            project.reload().context("プロジェクトを読み直せません")?;
+                        return Ok(Outcome::Opened(project, graph, view));
                     }
-                    let (project, graph) = ProjectFile::open(&path)
+                    let (project, graph, view) = ProjectFile::open(&path)
                         .with_context(|| format!("{} を開けません", path.display()))?;
-                    Ok(Outcome::Opened(Arc::new(project), graph))
+                    Ok(Outcome::Opened(Arc::new(project), graph, view))
                 })
                 .await
         }
@@ -315,8 +319,9 @@ async fn run_command(
             else {
                 return Ok(Outcome::Stay);
             };
-            let (project, graph) = create_project(path, graph, cx).await?;
-            Ok(Outcome::Opened(project, graph))
+            let view = CanvasView::default();
+            let (project, graph) = create_project(path, graph, view, cx).await?;
+            Ok(Outcome::Opened(project, graph, view))
         }
         Command::Export => {
             let project = project.context("プロジェクトを開いてください")?;
@@ -354,9 +359,9 @@ async fn run_command(
             let Some(path) = choose_project_destination(&directory, &suggested, cx).await? else {
                 return Ok(Outcome::Stay);
             };
-            let (_, graph) = capture_snapshot(editor, cx)?;
-            let (project, graph) = create_project(path, graph, cx).await?;
-            Ok(Outcome::SavedAs(project, graph))
+            let (_, graph, view) = capture_snapshot(editor, cx)?;
+            let (project, graph) = create_project(path, graph, view, cx).await?;
+            Ok(Outcome::SavedAs(project, graph, view))
         }
         Command::CloseProject => Ok(Outcome::ProjectClosed),
         Command::Close => Ok(Outcome::Close),
@@ -367,11 +372,12 @@ async fn run_command(
 async fn create_project(
     path: PathBuf,
     graph: Graph,
+    view: CanvasView,
     cx: &mut AsyncWindowContext,
 ) -> Result<(Arc<ProjectFile>, Graph)> {
     cx.background_executor()
         .spawn(async move {
-            let project = ProjectFile::create(&path, &graph)?;
+            let project = ProjectFile::create(&path, &graph, view)?;
             Ok((Arc::new(project), graph))
         })
         .await
@@ -431,7 +437,7 @@ mod tests {
     use crate::{
         exchange,
         graph::Graph,
-        project::ProjectFile,
+        project::{CanvasView, ProjectFile},
         project_tests::legacy_fixture,
         ui::{CloseProject, Editor},
     };
@@ -477,10 +483,71 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn restores_the_last_saved_canvas_view_after_reopening(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("view.lbproj");
+        ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        let timeout = Duration::from_secs(4);
+        let open = |cx: &mut TestAppContext| {
+            click(cx, window, "開く");
+            cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        };
+
+        open(cx);
+        cx.wait_for(window, timeout, |_, cx| {
+            let state = editor.read(cx);
+            state.project.is_some() && !state.busy
+        })
+        .await;
+
+        click(cx, window, "zoom-in");
+        let saved_view = cx.update(|cx| {
+            let state = editor.read(cx);
+            let view = state.viewport.view();
+            assert!(view.zoom > 1.0);
+            assert_ne!(view.pan_x, 0.0);
+            assert_ne!(view.pan_y, 0.0);
+            assert!(!state.has_changes(cx));
+            assert!(state.can_save(cx));
+            view
+        });
+
+        click(cx, window, "保存");
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        cx.update(|cx| assert!(!editor.read(cx).can_save(cx)));
+
+        click(cx, window, "reset-view");
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert_eq!(state.viewport.view(), CanvasView::default());
+            assert!(state.can_save(cx));
+        });
+        close_project(cx, window);
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        assert!(!cx.has_pending_prompt());
+        cx.update(|cx| assert!(editor.read(cx).project.is_none()));
+
+        open(cx);
+        cx.wait_for(window, timeout, |_, cx| {
+            let state = editor.read(cx);
+            state.project.is_some() && !state.busy
+        })
+        .await;
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert_eq!(state.viewport.view(), saved_view);
+            assert!(!state.can_save(cx));
+        });
+    }
+
+    #[gpui_kit::test]
     async fn toggles_panels_independently_and_keeps_the_detail_draft(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("panels.lbproj");
-        ProjectFile::create(&path, &Graph::default()).unwrap();
+        ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
         let (window, editor) = open_test_editor(cx);
         click(cx, window, "開く");
         cx.simulate_path_prompt_response(|_| Some(vec![path]));
@@ -651,6 +718,8 @@ mod tests {
         cx.simulate_path_prompt_response(|_| Some(vec![legacy.clone()]));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
+        click(cx, "zoom-in");
+        let migrated_view = cx.update(|cx| editor.read(cx).viewport.view());
         cx.update(|cx| {
             window
                 .update(cx, |_, window, cx| {
@@ -685,6 +754,8 @@ mod tests {
             let project = state.project.as_ref().unwrap();
             assert_eq!(project.path(), migrated.canonicalize().unwrap());
             assert_eq!(project.saved_graph().unwrap(), state.graph);
+            assert_eq!(project.reload().unwrap().1, migrated_view);
+            assert!(!state.can_save(cx));
             assert_eq!(state.graph.nodes().len(), 2);
             assert!(
                 state
@@ -722,14 +793,17 @@ mod tests {
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
         cx.update(|cx| assert!(!editor.read(cx).can_save(cx)));
-        assert_eq!(crate::storage::read_snapshot(&legacy).unwrap(), (2, saved));
+        assert_eq!(
+            crate::storage::read_snapshot(&legacy).unwrap(),
+            (2, saved, CanvasView::default())
+        );
     }
 
     #[gpui_kit::test]
     async fn closes_project_after_confirmation_and_releases_edit_lock(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orders.lbproj");
-        ProjectFile::create(&path, &Graph::default()).unwrap();
+        ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
         let (window, editor) = open_test_editor(cx);
         let timeout = Duration::from_secs(4);
         let open = |cx: &mut TestAppContext| {
@@ -813,7 +887,7 @@ mod tests {
                 })
                 .unwrap();
         });
-        let (_, saved) = ProjectFile::open(&path).unwrap();
+        let (_, saved, _) = ProjectFile::open(&path).unwrap();
         assert_eq!(saved.nodes().values().next().unwrap().name, "注文");
 
         open(cx);
@@ -857,7 +931,7 @@ mod tests {
     async fn finder_opens_a_project_and_respects_cancel(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("注文 #1.lbproj");
-        ProjectFile::create(&path, &Graph::default()).unwrap();
+        ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
         let (window, editor) = open_test_editor(cx);
         let open = |cx: &mut TestAppContext, path: &std::path::Path| {
             let url = url::Url::from_file_path(path).unwrap().to_string();

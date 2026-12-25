@@ -13,26 +13,58 @@ use sha2::{Digest, Sha256};
 
 use crate::{graph::Graph, storage};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasView {
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub zoom: f64,
+}
+
+impl Default for CanvasView {
+    fn default() -> Self {
+        Self {
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl CanvasView {
+    pub const MIN_ZOOM: f64 = 0.2;
+    pub const MAX_ZOOM: f64 = 3.0;
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.pan_x.is_finite()
+                && self.pan_y.is_finite()
+                && (Self::MIN_ZOOM..=Self::MAX_ZOOM).contains(&self.zoom),
+            "ダイアグラムの表示位置またはズーム倍率が無効です"
+        );
+        Ok(())
+    }
+}
+
 pub enum ProjectFile {
     Container(Container),
     Sqlite(storage::SqliteProject),
 }
 
 impl ProjectFile {
-    pub fn create(path: &Path, graph: &Graph) -> Result<Self> {
-        Ok(Self::Container(Container::create(path, graph)?))
+    pub fn create(path: &Path, graph: &Graph, view: CanvasView) -> Result<Self> {
+        Ok(Self::Container(Container::create(path, graph, view)?))
     }
 
-    pub fn open(path: &Path) -> Result<(Self, Graph)> {
+    pub fn open(path: &Path) -> Result<(Self, Graph, CanvasView)> {
         let path = path
             .canonicalize()
             .context("プロジェクトのファイルが見つかりません")?;
         if has_extension(&path, "lbproj") {
-            let (container, graph) = Container::open(path)?;
-            Ok((Self::Container(container), graph))
+            let (container, graph, view) = Container::open(path)?;
+            Ok((Self::Container(container), graph, view))
         } else if has_extension(&path, "sqlite") {
-            let (project, graph) = storage::SqliteProject::open(&path)?;
-            Ok((Self::Sqlite(project), graph))
+            let (project, graph, view) = storage::SqliteProject::open(&path)?;
+            Ok((Self::Sqlite(project), graph, view))
         } else {
             bail!(".lbproj または .sqlite のプロジェクトを選んでください")
         }
@@ -52,7 +84,7 @@ impl ProjectFile {
         }
     }
 
-    pub fn reload(&self) -> Result<Graph> {
+    pub fn reload(&self) -> Result<(Graph, CanvasView)> {
         match self {
             Self::Container(project) => project.reload(),
             Self::Sqlite(project) => project.reload(),
@@ -73,10 +105,10 @@ impl ProjectFile {
         }
     }
 
-    pub fn save(&self, graph: &Graph) -> Result<()> {
+    pub fn save(&self, graph: &Graph, view: CanvasView) -> Result<()> {
         match self {
-            Self::Container(project) => project.save(graph, File::sync_all),
-            Self::Sqlite(project) => project.save(graph),
+            Self::Container(project) => project.save(graph, view, File::sync_all),
+            Self::Sqlite(project) => project.save(graph, view),
         }
     }
 }
@@ -90,7 +122,7 @@ pub fn read_container_snapshot(path: &Path) -> Result<(u32, Graph)> {
     let path = path
         .canonicalize()
         .context("プロジェクトのファイルが見つかりません")?;
-    let (_, version, graph) = read_project(&path)?;
+    let (_, version, graph, _) = read_project(&path)?;
     Ok((version, graph))
 }
 
@@ -120,7 +152,7 @@ struct Fingerprint {
 }
 
 impl Container {
-    fn create(path: &Path, graph: &Graph) -> Result<Self> {
+    fn create(path: &Path, graph: &Graph, view: CanvasView) -> Result<Self> {
         ensure!(
             has_extension(path, "lbproj"),
             "保存先の拡張子は .lbproj を指定してください"
@@ -139,7 +171,7 @@ impl Container {
         let directory = File::open(&parent).context("保存先のフォルダを開けません")?;
         ensure_new_path(&path)?;
         let lock = lock_path(&path)?;
-        let mut temporary = archive::prepare(&parent, graph)?;
+        let mut temporary = archive::prepare(&parent, graph, view)?;
         let (fingerprint, _) = fingerprint(temporary.as_file_mut())?;
         let file = match temporary.persist_noclobber(&path) {
             Ok(file) => file,
@@ -171,9 +203,9 @@ impl Container {
         })
     }
 
-    fn open(path: PathBuf) -> Result<(Self, Graph)> {
+    fn open(path: PathBuf) -> Result<(Self, Graph, CanvasView)> {
         let lock = lock_path(&path)?;
-        let (baseline, version, graph) = read_project(&path)?;
+        let (baseline, version, graph, view) = read_project(&path)?;
         let project = Self {
             path,
             _session_lock: lock,
@@ -183,7 +215,7 @@ impl Container {
                 needs_upgrade: version == 1,
             }),
         };
-        Ok((project, graph))
+        Ok((project, graph, view))
     }
 
     fn matches_path(&self, candidate: &Path) -> bool {
@@ -202,26 +234,27 @@ impl Container {
             .map_err(|_| anyhow::anyhow!("プロジェクトの保存状態を参照できません"))
     }
 
-    fn reload(&self) -> Result<Graph> {
+    fn reload(&self) -> Result<(Graph, CanvasView)> {
         let mut state = self.state()?;
-        let (baseline, version, graph) = read_project(&self.path)?;
+        let (baseline, version, graph, view) = read_project(&self.path)?;
         *state = State {
             baseline,
             saved_graph: graph.clone(),
             needs_upgrade: version == 1,
         };
-        Ok(graph)
+        Ok((graph, view))
     }
 
     fn save(
         &self,
         graph: &Graph,
+        view: CanvasView,
         sync_directory: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<()> {
         let mut state = self.state()?;
         let parent = self.path.parent().context("保存先のフォルダがありません")?;
         let directory = File::open(parent).context("保存先のフォルダを開けません")?;
-        let mut temporary = archive::prepare(parent, graph)?;
+        let mut temporary = archive::prepare(parent, graph, view)?;
         let (replacement, _) = fingerprint(temporary.as_file_mut())?;
 
         let verify = || -> Result<()> {
@@ -297,10 +330,10 @@ fn lock_path(path: &Path) -> Result<File> {
     }
 }
 
-fn read_project(path: &Path) -> Result<(Baseline, u32, Graph)> {
+fn read_project(path: &Path) -> Result<(Baseline, u32, Graph, CanvasView)> {
     let mut file = open_regular(path)?;
     let (fingerprint, metadata) = fingerprint(&mut file)?;
-    let (version, graph) = archive::read(&mut file)?;
+    let (version, graph, view) = archive::read(&mut file)?;
     ensure!(
         same_revision(&metadata, &file.metadata()?),
         "読み込み中にファイルが変更されました"
@@ -313,6 +346,7 @@ fn read_project(path: &Path) -> Result<(Baseline, u32, Graph)> {
         },
         version,
         graph,
+        view,
     ))
 }
 
@@ -418,7 +452,8 @@ mod tests {
         let directory = tempdir()?;
         let path = directory.path().join("retry.lbproj");
         let mut graph = Graph::default();
-        let project = Container::create(&path, &graph)?;
+        let view = CanvasView::default();
+        let project = Container::create(&path, &graph, view)?;
         graph.put_node(Node {
             id: Uuid::new_v4(),
             name: "注文".to_owned(),
@@ -429,13 +464,15 @@ mod tests {
         })?;
 
         let error = project
-            .save(&graph, |_| Err(io::Error::other("simulated fsync failure")))
+            .save(&graph, view, |_| {
+                Err(io::Error::other("simulated fsync failure"))
+            })
             .unwrap_err();
         assert!(format!("{error:#}").contains("永続化を確認できません"));
         assert_eq!(project.state()?.saved_graph, Graph::default());
-        let (_, _, replaced_graph) = read_project(&path)?;
+        let (_, _, replaced_graph, _) = read_project(&path)?;
         assert_eq!(replaced_graph, graph);
-        project.save(&graph, File::sync_all)?;
+        project.save(&graph, view, File::sync_all)?;
         assert_eq!(project.state()?.saved_graph, graph);
         Ok(())
     }
