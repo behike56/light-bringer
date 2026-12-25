@@ -13,7 +13,10 @@ use serde::de::{DeserializeOwned, value::StringDeserializer};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode};
+use crate::{
+    graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
+    project::CanvasView,
+};
 
 const SCHEMA_VERSION: u32 = 2;
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"LBGR");
@@ -69,7 +72,7 @@ impl SqliteProject {
         let path = parent.join(path.file_name().context("ファイル名がありません")?);
         let temp = NamedTempFile::new_in(parent).context("プロジェクトを作成できません")?;
         let session_lock = lock_session(temp.as_file())?;
-        initialize(connect(temp.path())?, graph)?;
+        initialize(connect(temp.path())?, graph, CanvasView::default())?;
         let file = temp.persist_noclobber(&path).context(
             "プロジェクトを作成できません。保存先に同名ファイルがないか確認してください",
         )?;
@@ -81,7 +84,7 @@ impl SqliteProject {
         })
     }
 
-    pub fn open(path: &Path) -> Result<(Self, Graph)> {
+    pub fn open(path: &Path) -> Result<(Self, Graph, CanvasView)> {
         let path = path
             .canonicalize()
             .context("プロジェクトのファイルが見つかりません")?;
@@ -97,8 +100,8 @@ impl SqliteProject {
             _session_lock: session_lock,
             needs_upgrade: AtomicBool::new(false),
         };
-        let graph = project.reload()?;
-        Ok((project, graph))
+        let (graph, view) = project.reload()?;
+        Ok((project, graph, view))
     }
 
     pub fn path(&self) -> &Path {
@@ -113,27 +116,31 @@ impl SqliteProject {
     }
 
     pub fn read(&self) -> Result<Graph> {
-        self.read_versioned().map(|(_, graph)| graph)
+        self.read_versioned().map(|(_, graph, _)| graph)
     }
 
-    pub fn reload(&self) -> Result<Graph> {
-        let (version, graph) = self.read_versioned()?;
+    pub fn reload(&self) -> Result<(Graph, CanvasView)> {
+        let (version, graph, view) = self.read_versioned()?;
         self.needs_upgrade.store(version == 1, Ordering::Relaxed);
-        Ok(graph)
+        Ok((graph, view))
     }
 
     pub fn needs_upgrade(&self) -> bool {
         self.needs_upgrade.load(Ordering::Relaxed)
     }
 
-    fn read_versioned(&self) -> Result<(u32, Graph)> {
+    fn read_versioned(&self) -> Result<(u32, Graph, CanvasView)> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
         let version = check_version(&transaction)?;
-        Ok((version, read_graph(&transaction, version)?))
+        Ok((
+            version,
+            read_graph(&transaction, version)?,
+            read_canvas_view(&transaction)?,
+        ))
     }
 
-    pub fn save(&self, graph: &Graph) -> Result<()> {
+    pub fn save(&self, graph: &Graph, view: CanvasView) -> Result<()> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if check_version(&transaction)? == 1 {
@@ -142,6 +149,7 @@ impl SqliteProject {
         // Foreign-key cascades remove the old edges and positions in the same transaction.
         transaction.execute("DELETE FROM nodes", [])?;
         insert_graph(&transaction, graph)?;
+        write_canvas_view(&transaction, view)?;
         transaction.commit()?;
         self.needs_upgrade.store(false, Ordering::Relaxed);
         Ok(())
@@ -221,16 +229,16 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-pub fn write_snapshot(path: &Path, graph: &Graph) -> Result<()> {
+pub fn write_snapshot(path: &Path, graph: &Graph, view: CanvasView) -> Result<()> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )?;
     connection.pragma_update(None, "foreign_keys", true)?;
-    initialize(connection, graph)
+    initialize(connection, graph, view)
 }
 
-pub fn read_snapshot(path: &Path) -> Result<(u32, Graph)> {
+pub fn read_snapshot(path: &Path) -> Result<(u32, Graph, CanvasView)> {
     let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.pragma_update(None, "trusted_schema", false)?;
     let transaction = connection.transaction()?;
@@ -250,17 +258,67 @@ pub fn read_snapshot(path: &Path) -> Result<(u32, Graph)> {
         )?;
         ensure!(exists, "SQLite にテーブル {table} がありません");
     }
-    Ok((version, read_graph(&transaction, version)?))
+    Ok((
+        version,
+        read_graph(&transaction, version)?,
+        read_canvas_view(&transaction)?,
+    ))
 }
 
-fn initialize(mut connection: Connection, graph: &Graph) -> Result<()> {
+fn initialize(mut connection: Connection, graph: &Graph, view: CanvasView) -> Result<()> {
     let transaction = connection.transaction()?;
     transaction.execute_batch(SCHEMA_V1)?;
     transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
     migrate_to_v2(&transaction)?;
     insert_graph(&transaction, graph)?;
+    write_canvas_view(&transaction, view)?;
     transaction.commit()?;
     connection.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
+fn read_canvas_view(connection: &Connection) -> Result<CanvasView> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_list
+                       WHERE schema = 'main' AND name = 'canvas_view' AND type = 'table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(CanvasView::default());
+    }
+
+    let view = connection.query_row(
+        "SELECT pan_x, pan_y, zoom FROM main.canvas_view WHERE id = 1",
+        [],
+        |row| {
+            Ok(CanvasView {
+                pan_x: row.get(0)?,
+                pan_y: row.get(1)?,
+                zoom: row.get(2)?,
+            })
+        },
+    )?;
+    view.validate()?;
+    Ok(view)
+}
+
+fn write_canvas_view(transaction: &Transaction<'_>, view: CanvasView) -> Result<()> {
+    view.validate()?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.canvas_view (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             pan_x REAL NOT NULL,
+             pan_y REAL NOT NULL,
+             zoom REAL NOT NULL
+         ) STRICT;",
+    )?;
+    transaction.execute(
+        "INSERT INTO main.canvas_view (id, pan_x, pan_y, zoom) VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET pan_x = excluded.pan_x, pan_y = excluded.pan_y,
+                                      zoom = excluded.zoom",
+        params![view.pan_x, view.pan_y, view.zoom],
+    )?;
     Ok(())
 }
 

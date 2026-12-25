@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     exchange,
     graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
-    project::ProjectFile,
+    project::{CanvasView, ProjectFile},
     storage::SqliteProject,
 };
 
@@ -75,9 +75,9 @@ fn preserves_ids_direction_annotations_and_layout_through_both_formats() -> Resu
     assert_ne!(graph.positions()[&child].x, 110.0);
 
     let project = SqliteProject::create(&db, &Graph::default())?;
-    project.save(&graph)?;
+    project.save(&graph, CanvasView::default())?;
     drop(project);
-    let (project, reopened) = SqliteProject::open(&db)?;
+    let (project, reopened, _) = SqliteProject::open(&db)?;
     assert_eq!(reopened, graph);
 
     exchange::write(&json_path, &project.read()?)?;
@@ -116,11 +116,12 @@ fn locks_aliases_until_the_editing_session_ends() -> Result<()> {
 }
 
 pub(crate) fn legacy_fixture(path: &Path, graph: &Graph) -> Result<Vec<u8>> {
-    crate::storage::write_snapshot(path, graph)?;
+    crate::storage::write_snapshot(path, graph, CanvasView::default())?;
     Connection::open(path)?.execute_batch(
         "ALTER TABLE nodes DROP COLUMN event_storming_kind;
          ALTER TABLE edges DROP COLUMN event_storming_relation;
          DROP TABLE project_settings;
+         DROP TABLE canvas_view;
          PRAGMA user_version = 1;",
     )?;
     let mut bytes = Vec::new();
@@ -145,18 +146,30 @@ fn legacy_sqlite_migration_is_deferred_and_rolls_back_alongside_data() -> Result
            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
     )?;
     let before = fs::read(&db)?;
-    let (project, mut edited) = SqliteProject::open(&db)?;
+    let (project, mut edited, view) = SqliteProject::open(&db)?;
     assert_eq!(edited, graph);
+    assert_eq!(view, CanvasView::default());
     assert_eq!(edited.mode(), ProjectMode::Free);
     assert_eq!(fs::read(&db)?, before);
 
     edited.set_mode(ProjectMode::Ddd);
-    assert!(project.save(&edited).is_err());
+    let updated_view = CanvasView {
+        pan_x: -125.5,
+        pan_y: 30.25,
+        zoom: 1.5,
+    };
+    assert!(project.save(&edited, updated_view).is_err());
     assert_eq!(fs::read(&db)?, before);
-    assert_eq!(crate::storage::read_snapshot(&db)?, (1, graph));
+    assert_eq!(
+        crate::storage::read_snapshot(&db)?,
+        (1, graph, CanvasView::default())
+    );
     connection.execute_batch("DROP TRIGGER fail_save")?;
-    project.save(&edited)?;
-    assert_eq!(crate::storage::read_snapshot(&db)?, (2, edited));
+    project.save(&edited, updated_view)?;
+    assert_eq!(
+        crate::storage::read_snapshot(&db)?,
+        (2, edited, updated_view)
+    );
     Ok(())
 }
 
@@ -242,8 +255,8 @@ fn ddd_flow_and_typed_edges_round_trip_and_validate_in_both_modes() -> Result<()
 
     let dir = tempdir()?;
     let path = dir.path().join("ddd.lbproj");
-    let project = ProjectFile::create(&path, &graph)?;
-    assert_eq!(project.reload()?, graph);
+    let project = ProjectFile::create(&path, &graph, CanvasView::default())?;
+    assert_eq!(project.reload()?.0, graph);
     let json = dir.path().join("ddd.json");
     exchange::write(&json, &graph)?;
     assert_eq!(exchange::read_snapshot(&json)?, (2, graph));
@@ -290,13 +303,13 @@ fn failed_save_rolls_back_and_a_retry_can_remove_persisted_edges_and_position() 
     let mut edited = graph.clone();
     assert_eq!(edited.related_edge_count(parent), 4);
     edited.remove_node(parent);
-    assert!(project.save(&edited).is_err());
+    assert!(project.save(&edited, CanvasView::default()).is_err());
     assert_eq!(project.read()?, graph);
 
     connection.execute_batch("DROP TRIGGER fail_save;")?;
-    project.save(&edited)?;
+    project.save(&edited, CanvasView::default())?;
     drop(project);
-    let (_, reopened) = SqliteProject::open(&db)?;
+    let (_, reopened, _) = SqliteProject::open(&db)?;
     assert_eq!(reopened, edited);
     assert!(reopened.edges().is_empty());
     assert!(!reopened.positions().contains_key(&parent));
@@ -382,12 +395,12 @@ fn container_round_trip_restores_all_records_and_full_precision_coordinates() ->
         y: f64::MAX,
     })?;
 
-    let project = ProjectFile::create(&path, &Graph::default())?;
-    assert_eq!(project.reload()?, Graph::default());
-    project.save(&graph)?;
+    let project = ProjectFile::create(&path, &Graph::default(), CanvasView::default())?;
+    assert_eq!(project.reload()?.0, Graph::default());
+    project.save(&graph, CanvasView::default())?;
     drop(project);
 
-    let (_, actual) = ProjectFile::open(&path)?;
+    let (_, actual, _) = ProjectFile::open(&path)?;
     assert_eq!(actual, graph);
     for (id, position) in graph.positions() {
         assert_eq!(actual.positions()[id].x.to_bits(), position.x.to_bits());
@@ -405,11 +418,11 @@ fn container_locks_symlinks_and_filesystem_aliases_across_atomic_replacement() -
     let symlink_path = dir.path().join("alias.lbproj");
     let case_variant = dir.path().join("CAFÉ.LBPROJ");
     let decomposed = dir.path().join("Cafe\u{301}.lbproj");
-    let project = ProjectFile::create(&file, &Graph::default())?;
+    let project = ProjectFile::create(&file, &Graph::default(), CanvasView::default())?;
     symlink(&file, &symlink_path)?;
     let (graph, _, _) = sample()?;
     for current in [&Graph::default(), &graph] {
-        project.save(current)?;
+        project.save(current, CanvasView::default())?;
         assert_eq!(project.saved_graph()?, *current);
         for path in [&file, &symlink_path, &case_variant, &decomposed] {
             // Case and Unicode normalization depend on the volume used to run the test.
@@ -431,11 +444,11 @@ fn container_detects_hardlinks_on_open_and_save() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("orders.lbproj");
     let alias = dir.path().join("alias.lbproj");
-    let project = ProjectFile::create(&path, &Graph::default())?;
+    let project = ProjectFile::create(&path, &Graph::default(), CanvasView::default())?;
     let before = fs::read(&path)?;
     fs::hard_link(&path, &alias)?;
     let (graph, _, _) = sample()?;
-    let error = project.save(&graph).unwrap_err();
+    let error = project.save(&graph, CanvasView::default()).unwrap_err();
     assert!(format!("{error:#}").contains("ハードリンク"));
     assert_eq!(fs::read(&path)?, before);
     drop(project);
@@ -455,25 +468,41 @@ fn container_refuses_in_place_edits_and_same_content_replacements() -> Result<()
     let alternate = dir.path().join("alternate.lbproj");
     let recovered = dir.path().join("recovered.lbproj");
     let (graph, parent, _) = sample()?;
-    let project = ProjectFile::create(&path, &graph)?;
+    let project = ProjectFile::create(&path, &graph, CanvasView::default())?;
     let mut changes = graph.clone();
     changes.remove_node(parent);
-    drop(ProjectFile::create(&alternate, &changes)?);
+    drop(ProjectFile::create(
+        &alternate,
+        &changes,
+        CanvasView::default(),
+    )?);
 
     let original = fs::read(&path)?;
     let external = fs::read(&alternate)?;
     fs::write(&path, &external)?;
-    assert!(format!("{:#}", project.save(&changes).unwrap_err()).contains("外部変更"));
+    assert!(
+        format!(
+            "{:#}",
+            project.save(&changes, CanvasView::default()).unwrap_err()
+        )
+        .contains("外部変更")
+    );
     assert_eq!(fs::read(&path)?, external);
     assert_eq!(project.saved_graph()?, graph);
 
     fs::write(&alternate, &original)?;
     fs::rename(&alternate, &path)?;
-    assert!(format!("{:#}", project.save(&changes).unwrap_err()).contains("外部変更"));
+    assert!(
+        format!(
+            "{:#}",
+            project.save(&changes, CanvasView::default()).unwrap_err()
+        )
+        .contains("外部変更")
+    );
     assert_eq!(fs::read(&path)?, original);
-    assert!(ProjectFile::create(&path, &changes).is_err());
-    let copy = ProjectFile::create(&recovered, &changes)?;
-    assert_eq!(copy.reload()?, changes);
+    assert!(ProjectFile::create(&path, &changes, CanvasView::default()).is_err());
+    let copy = ProjectFile::create(&recovered, &changes, CanvasView::default())?;
+    assert_eq!(copy.reload()?.0, changes);
     Ok(())
 }
 
@@ -516,14 +545,14 @@ fn measure_container_io_for_a_representative_graph() -> Result<()> {
         }
     }
 
-    let project = ProjectFile::create(&path, &Graph::default())?;
+    let project = ProjectFile::create(&path, &Graph::default(), CanvasView::default())?;
     let start = Instant::now();
-    project.save(&graph)?;
+    project.save(&graph, CanvasView::default())?;
     let save = start.elapsed();
     drop(project);
 
     let start = Instant::now();
-    let (_, restored) = ProjectFile::open(&path)?;
+    let (_, restored, _) = ProjectFile::open(&path)?;
     let open = start.elapsed();
     assert_eq!(restored, graph);
     println!(
@@ -540,11 +569,14 @@ fn measure_container_io_for_a_representative_graph() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version() -> Result<()> {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use std::{
+        io,
+        os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    };
 
     let dir = tempdir()?;
     let path = dir.path().join("orders.lbproj");
-    let project = ProjectFile::create(&path, &Graph::default())?;
+    let project = ProjectFile::create(&path, &Graph::default(), CanvasView::default())?;
     let previous = fs::read(&path)?;
     let (graph, _, _) = sample()?;
 
@@ -552,25 +584,29 @@ fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version()
     let mut readonly = original_permissions.clone();
     readonly.set_mode(0o500);
     fs::set_permissions(dir.path(), readonly)?;
-    let result = project.save(&graph);
+    let result = project.save(&graph, CanvasView::default());
     fs::set_permissions(dir.path(), original_permissions)?;
     assert!(format!("{:#}", result.unwrap_err()).contains("一時 ZIP を作成できません"));
     assert_eq!(fs::read(&path)?, previous);
 
-    let set_flag = |flag| {
-        Command::new("/usr/bin/chflags")
-            .arg(flag)
-            .arg(&path)
-            .status()
+    // Change the flag in-process to avoid inheriting other tests' file locks.
+    let file = fs::File::open(&path)?;
+    let set_flags = |flags| {
+        // SAFETY: file keeps the descriptor open for the duration of the call.
+        if unsafe { libc::fchflags(file.as_raw_fd(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     };
-    assert!(set_flag("uchg")?.success());
-    let result = project.save(&graph);
-    assert!(set_flag("nouchg")?.success());
+    set_flags(libc::UF_IMMUTABLE)?;
+    let result = project.save(&graph, CanvasView::default());
+    set_flags(0)?;
     assert!(format!("{:#}", result.unwrap_err()).contains("置き換えられません"));
     assert_eq!(fs::read(&path)?, previous);
     assert_eq!(project.saved_graph()?, Graph::default());
 
-    project.save(&graph)?;
-    assert_eq!(project.reload()?, graph);
+    project.save(&graph, CanvasView::default())?;
+    assert_eq!(project.reload()?.0, graph);
     Ok(())
 }
