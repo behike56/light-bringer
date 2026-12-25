@@ -1064,6 +1064,8 @@ fn coord(p: Point<Pixels>) -> Coord {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::choose_editor_menu_item;
+
     use super::{
         CARD_HEIGHT, CanvasView, NODE_HEIGHT, NODE_WIDTH, ProjectMode, Transform, node_boundary,
         node_half_size,
@@ -1144,12 +1146,7 @@ mod tests {
             .unwrap()
         });
         let open = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
-            cx.update(|cx| {
-                window
-                    .update(cx, |_, window, cx| window.click("開く", cx))
-                    .unwrap();
-            });
-            cx.run_until_parked();
+            choose_editor_menu_item(cx, window, "file-menu", "開く…");
             cx.simulate_path_prompt_response(|_| Some(vec![path.to_path_buf()]));
         };
 
@@ -1305,7 +1302,7 @@ mod tests {
             cx.run_until_parked();
         };
         let open = |cx: &mut gpui_kit::TestAppContext| {
-            click(cx, "開く");
+            click(cx, "welcome-open");
             cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         };
         let choose_alignment = |cx: &mut gpui_kit::TestAppContext, steps| {
@@ -1462,7 +1459,7 @@ mod tests {
             assert_eq!(state.graph.positions()[&ids[1]].x, 300.0);
             assert_eq!(state.graph.positions()[&ids[1]].y, 140.0);
         });
-        click(cx, "開く");
+        choose_editor_menu_item(cx, window, "file-menu", "開く…");
         cx.simulate_prompt_answer("破棄");
         cx.run_until_parked();
         cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
@@ -1643,7 +1640,10 @@ mod tests {
                 });
             };
         let timeout = Duration::from_secs(4);
-        click(cx, "新規");
+        let switch_to_free = |cx: &mut gpui_kit::TestAppContext| {
+            choose_editor_menu_item(cx, window, "switch-mode", ProjectMode::Free.label());
+        };
+        click(cx, "welcome-new");
         cx.simulate_prompt_answer(ProjectMode::Ddd.label());
         cx.run_until_parked();
         cx.simulate_new_path_selection(|_| Some(path.clone()));
@@ -1653,6 +1653,13 @@ mod tests {
             cx.update(|cx| editor.read(cx).graph.mode()),
             ProjectMode::Ddd
         );
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.find("toggle-sidebar").label(), Some("一覧"));
+                })
+                .unwrap();
+        });
 
         let mut ids = Vec::new();
         for (kind, name) in [
@@ -1668,7 +1675,7 @@ mod tests {
                     .update(cx, |_, window, cx| window.input(name, cx))
                     .unwrap()
             });
-            click(cx, "switch-mode");
+            switch_to_free(cx);
             cx.update(|cx| {
                 assert_eq!(editor.read(cx).graph.mode(), ProjectMode::Ddd);
                 assert!(editor.read(cx).error.as_ref().unwrap().contains("反映"));
@@ -1763,9 +1770,9 @@ mod tests {
             saved
         });
 
-        click(cx, "switch-mode");
+        switch_to_free(cx);
         cx.update(|cx| assert!(editor.read(cx).has_changes(cx)));
-        click(cx, "開く");
+        choose_editor_menu_item(cx, window, "file-menu", "開く…");
         cx.simulate_prompt_answer("破棄");
         cx.run_until_parked();
         cx.simulate_path_prompt_response(|_| Some(vec![path]));
@@ -1773,7 +1780,7 @@ mod tests {
             .await;
         cx.update(|cx| assert_eq!(editor.read(cx).graph, saved));
 
-        click(cx, "switch-mode");
+        switch_to_free(cx);
         click(cx, "保存");
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;

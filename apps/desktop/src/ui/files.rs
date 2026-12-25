@@ -439,7 +439,7 @@ mod tests {
         graph::Graph,
         project::{CanvasView, ProjectFile},
         project_tests::legacy_fixture,
-        ui::{CloseProject, Editor},
+        ui::{CloseProject, Editor, choose_editor_menu_item},
     };
 
     fn open_test_editor(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Editor>) {
@@ -490,7 +490,7 @@ mod tests {
         let (window, editor) = open_test_editor(cx);
         let timeout = Duration::from_secs(4);
         let open = |cx: &mut TestAppContext| {
-            click(cx, window, "開く");
+            click(cx, window, "welcome-open");
             cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         };
 
@@ -546,10 +546,19 @@ mod tests {
     #[gpui_kit::test]
     async fn toggles_panels_independently_and_keeps_the_detail_draft(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("panels.lbproj");
+        let path = directory
+            .path()
+            .join(format!("{}.lbproj", "orders-".repeat(26)));
         ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
         let (window, editor) = open_test_editor(cx);
-        click(cx, window, "開く");
+        click(cx, window, "welcome-open");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.find("editor-status").label(), Some("処理中…"));
+                })
+                .unwrap();
+        });
         cx.simulate_path_prompt_response(|_| Some(vec![path]));
         cx.wait_for(window, Duration::from_secs(4), |_, cx| {
             let state = editor.read(cx);
@@ -557,9 +566,50 @@ mod tests {
         })
         .await;
 
+        cx.simulate_window_resize(window, size(px(920.), px(590.)));
         cx.update(|cx| {
             window
                 .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let canvas = window.find("graph-canvas").bounds();
+                    let header = window.find("editor-header").bounds();
+                    let name = window.find("project-name").bounds();
+                    let status = window.find("editor-status");
+                    assert_eq!(status.label(), Some("保存済み"));
+                    let status = status.bounds();
+                    let save = window.find("保存").bounds();
+                    let file = window.find("file-menu").bounds();
+                    assert_eq!(header.size.width, px(920.));
+                    assert!(name.right() < status.left() && status.left() - name.right() < px(20.));
+                    assert!(status.right() < save.left());
+                    assert!(save.right() < file.left() && file.right() < header.right());
+                    assert!(file.bottom() <= header.bottom() && header.bottom() <= canvas.top());
+
+                    let sidebar = window.find("toggle-sidebar");
+                    assert_eq!(sidebar.label(), Some("ノード"));
+                    let sidebar = sidebar.bounds();
+                    let mode = window.find("switch-mode").bounds();
+                    let detail = window.find("toggle-inspector").bounds();
+                    assert!(canvas.bottom() <= sidebar.top());
+                    assert!(sidebar.right() < mode.left());
+                    assert!(mode.right() < detail.left() && detail.right() < header.right());
+
+                    let background = window.find("canvas-background").bounds();
+                    assert!(canvas.top() < background.top() && background.right() < canvas.right());
+
+                    window.click("switch-mode", cx);
+                    let popup = window.find("popup-menu").bounds();
+                    assert!(popup.bottom() <= mode.top());
+                    window.press("escape", cx);
+                })
+                .unwrap();
+        });
+        cx.simulate_window_resize(window, size(px(1240.), px(780.)));
+
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
                     let expanded_width = window.find("graph-canvas").bounds().size.width;
                     window.click("toggle-inspector", cx);
                     let inspector_closed_width = window.find("graph-canvas").bounds().size.width;
@@ -567,6 +617,10 @@ mod tests {
                     window.click("add-node", cx);
                     window.input("注文", cx);
                     assert!(window.try_find("apply").is_some());
+                    assert_eq!(
+                        window.find("editor-status").label(),
+                        Some("未保存の変更あり")
+                    );
 
                     window.click("toggle-sidebar", cx);
                     assert!(window.try_find("add-node").is_none());
@@ -597,7 +651,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn creates_exports_imports_and_reopens_projects_from_the_toolbar(
+    async fn creates_exports_imports_and_reopens_projects_from_the_file_menu(
         cx: &mut TestAppContext,
     ) {
         let directory = tempfile::tempdir().unwrap();
@@ -606,9 +660,12 @@ mod tests {
         let imported = directory.path().join("restored.lbproj");
         let (window, editor) = open_test_editor(cx);
         let click = |cx: &mut TestAppContext, label| click(cx, window, label);
+        let file_menu = |cx: &mut TestAppContext, label| {
+            choose_editor_menu_item(cx, window, "file-menu", label);
+        };
         let timeout = Duration::from_secs(4);
 
-        click(cx, "新規");
+        file_menu(cx, "新規プロジェクト…");
         cx.simulate_prompt_answer(crate::graph::ProjectMode::Free.label());
         cx.run_until_parked();
         assert!(cx.did_prompt_for_new_path());
@@ -639,7 +696,7 @@ mod tests {
                 .unwrap()
         });
 
-        click(cx, "JSON 書出");
+        file_menu(cx, "JSON 書出…");
         assert!(cx.did_prompt_for_new_path());
         cx.simulate_new_path_selection(|_| Some(export.clone()));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
@@ -648,7 +705,7 @@ mod tests {
 
         let broken = directory.path().join("broken.lbproj");
         fs::write(&broken, b"not a project").unwrap();
-        click(cx, "開く");
+        file_menu(cx, "開く…");
         cx.simulate_prompt_answer("破棄");
         cx.run_until_parked();
         cx.simulate_path_prompt_response(|_| Some(vec![broken]));
@@ -665,14 +722,14 @@ mod tests {
             assert!(state.error.as_ref().unwrap().contains("開けません"));
         });
 
-        click(cx, "JSON 取込");
+        file_menu(cx, "JSON 取込…");
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("キャンセル");
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
         cx.update(|cx| assert!(editor.read(cx).has_changes(cx)));
 
-        click(cx, "JSON 取込");
+        file_menu(cx, "JSON 取込…");
         cx.simulate_prompt_answer("破棄");
         cx.run_until_parked();
         assert!(cx.did_prompt_for_paths());
@@ -697,7 +754,7 @@ mod tests {
             assert_eq!(state.graph, saved);
         });
 
-        click(cx, "開く");
+        file_menu(cx, "開く…");
         assert!(cx.did_prompt_for_paths());
         cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
@@ -714,7 +771,7 @@ mod tests {
         let legacy = directory.path().join("legacy.sqlite");
         legacy_fixture(&legacy, &saved).unwrap();
         let legacy_before = fs::read(&legacy).unwrap();
-        click(cx, "開く");
+        file_menu(cx, "開く…");
         cx.simulate_path_prompt_response(|_| Some(vec![legacy.clone()]));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
@@ -729,7 +786,7 @@ mod tests {
                 .unwrap()
         });
 
-        click(cx, "別名で保存");
+        file_menu(cx, "別名で保存…");
         cx.simulate_new_path_selection(|_| Some(path.clone()));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
@@ -744,7 +801,7 @@ mod tests {
         });
 
         let migrated = directory.path().join("migrated.lbproj");
-        click(cx, "別名で保存");
+        file_menu(cx, "別名で保存…");
         cx.simulate_new_path_selection(|_| Some(migrated.with_extension("")));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
@@ -767,7 +824,7 @@ mod tests {
         });
         assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
 
-        click(cx, "開く");
+        file_menu(cx, "開く…");
         cx.simulate_path_prompt_response(|_| Some(vec![legacy.clone()]));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
@@ -785,7 +842,7 @@ mod tests {
         assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
         assert!(ProjectFile::open(&legacy).is_ok());
 
-        click(cx, "開く");
+        click(cx, "welcome-open");
         cx.simulate_path_prompt_response(|_| Some(vec![legacy.clone()]));
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
@@ -807,7 +864,7 @@ mod tests {
         let (window, editor) = open_test_editor(cx);
         let timeout = Duration::from_secs(4);
         let open = |cx: &mut TestAppContext| {
-            click(cx, window, "開く");
+            click(cx, window, "welcome-open");
             cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
         };
         let assert_close_disabled = |cx: &mut TestAppContext| {
