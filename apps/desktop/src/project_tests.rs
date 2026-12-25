@@ -569,7 +569,10 @@ fn measure_container_io_for_a_representative_graph() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version() -> Result<()> {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use std::{
+        io,
+        os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    };
 
     let dir = tempdir()?;
     let path = dir.path().join("orders.lbproj");
@@ -586,15 +589,19 @@ fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version()
     assert!(format!("{:#}", result.unwrap_err()).contains("一時 ZIP を作成できません"));
     assert_eq!(fs::read(&path)?, previous);
 
-    let set_flag = |flag| {
-        Command::new("/usr/bin/chflags")
-            .arg(flag)
-            .arg(&path)
-            .status()
+    // Change the flag in-process to avoid inheriting other tests' file locks.
+    let file = fs::File::open(&path)?;
+    let set_flags = |flags| {
+        // SAFETY: file keeps the descriptor open for the duration of the call.
+        if unsafe { libc::fchflags(file.as_raw_fd(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     };
-    assert!(set_flag("uchg")?.success());
+    set_flags(libc::UF_IMMUTABLE)?;
     let result = project.save(&graph, CanvasView::default());
-    assert!(set_flag("nouchg")?.success());
+    set_flags(0)?;
     assert!(format!("{:#}", result.unwrap_err()).contains("置き換えられません"));
     assert_eq!(fs::read(&path)?, previous);
     assert_eq!(project.saved_graph()?, Graph::default());
