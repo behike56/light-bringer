@@ -16,6 +16,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
         label::Label,
+        menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder,
@@ -453,105 +454,125 @@ impl Editor {
         cx.notify();
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement {
         let has_project = self.project.is_some();
-        let disabled = self.busy;
-        let can_save = !disabled && self.can_save(cx);
-        let mode = self.graph.mode();
-        let next_mode = match mode {
-            ProjectMode::Free => ProjectMode::Ddd,
-            ProjectMode::Ddd => ProjectMode::Free,
-        };
         let name = self
             .project
             .as_ref()
             .and_then(|p| p.path().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "プロジェクト未選択".to_owned());
+        let status = if self.busy {
+            "処理中…".to_owned()
+        } else if self.has_changes(cx) {
+            self.status.as_ref().map_or_else(
+                || "未保存の変更あり".to_owned(),
+                |status| format!("{status} · 未保存の変更あり"),
+            )
+        } else {
+            self.status.clone().unwrap_or_else(|| {
+                if has_project {
+                    "保存済み".to_owned()
+                } else {
+                    String::new()
+                }
+            })
+        };
         div()
+            .id("editor-header")
+            .test_support()
             .flex()
             .items_center()
             .gap_2()
             .px_4()
-            .py_2()
-            .min_h(px(54.))
+            .py_1()
+            .min_h(px(38.))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 div()
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .when(has_project, |toolbar| {
-                toolbar
+                    .items_center()
+                    .gap_2()
                     .child(
-                        Self::panel_toggle(
-                            "toggle-sidebar",
-                            if mode == ProjectMode::Ddd {
-                                "カード"
-                            } else {
-                                "ノード"
-                            },
-                            self.sidebar_visible,
+                        div()
+                            .id("project-name")
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .when(!status.is_empty(), |group| {
+                        group.child(
+                            div()
+                                .id("editor-status")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(status.clone())
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status),
                         )
-                        .on_click(cx.listener(|editor, _, _, cx| {
-                            editor.sidebar_visible = !editor.sidebar_visible;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        Self::panel_toggle("toggle-inspector", "詳細", self.inspector_visible)
-                            .on_click(cx.listener(|editor, _, window, cx| {
-                                editor.inspector_visible = !editor.inspector_visible;
-                                if !editor.inspector_visible
-                                    && editor.inspector_focus.contains_focused(window, cx)
-                                {
-                                    editor.focus.focus(window, cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("switch-mode")
-                            .label(format!("{} ⇄", mode.label()))
-                            .tooltip(format!("{}に切り替え", next_mode.label()))
-                            .small()
-                            .outline()
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |editor, _, window, cx| {
-                                editor.switch_mode(next_mode, window, cx);
-                            })),
-                    )
-            })
-            .children(
-                [
-                    (Command::New, "新規", false),
-                    (Command::Open(None), "開く", false),
-                    (Command::Import, "JSON 取込", false),
-                    (Command::Export, "JSON 書出", !has_project),
-                    (Command::Save, "保存", !can_save),
-                    (Command::SaveAs, "別名で保存", !has_project),
-                ]
-                .into_iter()
-                .map(|(command, label, unavailable)| {
-                    let primary = command == Command::Save;
-                    let button = Button::new(label)
-                        .label(label)
-                        .small()
-                        .disabled(disabled || unavailable)
-                        .on_click(cx.listener(move |editor, _, window, cx| {
-                            editor.command(command.clone(), window, cx)
-                        }));
-                    if primary {
-                        button.primary()
-                    } else {
-                        button.outline()
-                    }
-                }),
+                    }),
             )
+            .child(
+                Button::new("保存")
+                    .label("保存")
+                    .small()
+                    .primary()
+                    .disabled(self.busy || !self.can_save(cx))
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.command(Command::Save, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("file-menu")
+                    .label("ファイル ▾")
+                    .small()
+                    .outline()
+                    .disabled(self.busy)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        menu.menu("新規プロジェクト…", Box::new(NewProject))
+                            .menu("開く…", Box::new(OpenProject))
+                            .menu_with_enable("別名で保存…", Box::new(SaveProjectAs), has_project)
+                            .separator()
+                            .menu("JSON 取込…", Box::new(ImportJson))
+                            .menu_with_enable("JSON 書出…", Box::new(ExportJson), has_project)
+                    }),
+            )
+    }
+
+    fn mode_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.graph.mode();
+        let editor = cx.entity().downgrade();
+        Button::new("switch-mode")
+            .label(format!("{} ▾", current.label()))
+            .tooltip("プロジェクトのモードを切り替え")
+            .small()
+            .ghost()
+            .disabled(self.busy)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                [ProjectMode::Free, ProjectMode::Ddd]
+                    .into_iter()
+                    .fold(menu, |menu, mode| {
+                        let editor = editor.clone();
+                        menu.item(
+                            PopupMenuItem::new(mode.label())
+                                .checked(current == mode)
+                                .on_click(move |_, window, cx| {
+                                    _ = editor.update(cx, |editor, cx| {
+                                        editor.switch_mode(mode, window, cx)
+                                    });
+                                }),
+                        )
+                    })
+            })
     }
 
     fn panel_toggle(id: &'static str, label: &'static str, visible: bool) -> Button {
@@ -559,7 +580,7 @@ impl Editor {
         Button::new(id)
             .label(label)
             .small()
-            .outline()
+            .ghost()
             .selected(visible)
             .toggled(visible)
             .tooltip(format!("{label}を{action}"))
@@ -832,27 +853,11 @@ impl Editor {
     }
 
     fn footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        let status = if self.busy {
-            "処理中…".to_owned()
-        } else if self.has_changes(cx) {
-            self.status.as_ref().map_or_else(
-                || "未保存の変更あり".to_owned(),
-                |status| format!("{status} · 未保存の変更あり"),
-            )
-        } else {
-            self.status.clone().unwrap_or_else(|| {
-                if self.project.is_some() {
-                    "保存済み".to_owned()
-                } else {
-                    String::new()
-                }
-            })
-        };
         div()
+            .id("editor-footer")
+            .test_support()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .when_some(self.error.clone(), |footer, error| {
                 footer.child(
                     div()
@@ -867,18 +872,49 @@ impl Editor {
                         .overflow_y_scrollbar(),
                 )
             })
-            .when(self.project.is_some() || self.busy, |footer| {
+            .when(self.project.is_some(), |footer| {
                 footer.child(
                     div()
                         .flex()
-                        .justify_between()
-                        .gap_4()
-                        .px_4()
-                        .py_2()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status)
-                        .child("空白をドラッグして移動 · スクロールで拡大・縮小"),
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_0p5()
+                        .min_h(px(30.))
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().sidebar)
+                        .child(
+                            Self::panel_toggle(
+                                "toggle-sidebar",
+                                if self.graph.mode() == ProjectMode::Ddd {
+                                    "一覧"
+                                } else {
+                                    "ノード"
+                                },
+                                self.sidebar_visible,
+                            )
+                            .on_click(cx.listener(
+                                |editor, _, _, cx| {
+                                    editor.sidebar_visible = !editor.sidebar_visible;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(div().flex_1())
+                        .child(self.mode_menu(cx))
+                        .child(
+                            Self::panel_toggle("toggle-inspector", "詳細", self.inspector_visible)
+                                .on_click(cx.listener(|editor, _, window, cx| {
+                                    editor.inspector_visible = !editor.inspector_visible;
+                                    if !editor.inspector_visible
+                                        && editor.inspector_focus.contains_focused(window, cx)
+                                    {
+                                        editor.focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
     }
@@ -916,13 +952,27 @@ impl Render for Editor {
                         .text_color(cx.theme().muted_foreground),
                 )
                 .child(
-                    Button::new("welcome-new")
-                        .label("新規プロジェクト")
-                        .primary()
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|editor, _, window, cx| {
-                            editor.command(Command::New, window, cx)
-                        })),
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("welcome-new")
+                                .label("新規プロジェクト")
+                                .primary()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|editor, _, window, cx| {
+                                    editor.command(Command::New, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("welcome-open")
+                                .label("開く")
+                                .outline()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|editor, _, window, cx| {
+                                    editor.command(Command::Open(None), window, cx);
+                                })),
+                        ),
                 )
         };
 
@@ -964,8 +1014,35 @@ impl Render for Editor {
             .on_action(cx.listener(|editor, _: &CloseWindow, window, cx| {
                 editor.command(Command::Close, window, cx)
             }))
-            .child(self.toolbar(cx))
+            .child(self.header(cx))
             .child(body)
             .child(self.footer(cx))
     }
+}
+
+#[cfg(test)]
+fn choose_editor_menu_item(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    trigger: &'static str,
+    label: &str,
+) {
+    use gpui_kit::test::TestWindowExt;
+
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, cx| window.click(trigger, cx))
+            .unwrap()
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, cx| {
+                let mut menu = window.within("popup-menu");
+                let item = menu.find_by_label(label);
+                menu.click(item.path().last().unwrap().clone(), cx);
+            })
+            .unwrap();
+    });
+    cx.run_until_parked();
 }
