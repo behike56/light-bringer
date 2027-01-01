@@ -1,3 +1,5 @@
+mod context_map;
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -12,11 +14,16 @@ use gpui_kit::{
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
     },
+    prelude::FluentBuilder,
     *,
 };
 
+use uuid::Uuid;
+
 use crate::{
-    graph::{CardKind, Edge, Graph, Position, ProjectMode, card_label},
+    graph::{
+        CardKind, ContextPosition, ContextSize, Edge, Graph, Position, ProjectMode, card_label,
+    },
     project::CanvasView,
 };
 
@@ -45,6 +52,12 @@ struct Transform {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ContextConnection {
+    Source,
+    Target(Uuid),
+}
+
+#[derive(Clone, Copy)]
 enum Drag {
     Pan {
         start: Coord,
@@ -54,6 +67,19 @@ enum Drag {
         initial: Position,
         preview: Position,
         offset: Coord,
+    },
+    Context {
+        id: Uuid,
+        origin: Coord,
+        start: Coord,
+        delta: Coord,
+    },
+    ResizeContext {
+        id: Uuid,
+        start: Coord,
+        initial: Bounds<f64>,
+        minimum: Size<f64>,
+        preview: Bounds<f64>,
     },
     Select {
         start: Coord,
@@ -136,13 +162,36 @@ impl Viewport {
         coord(p - self.bounds.get().origin)
     }
 
-    fn position(&self, stored: &Position) -> Coord {
+    fn position(&self, graph: &Graph, stored: &Position) -> Coord {
         match self.drag {
             Some(Drag::Node { preview, .. }) if preview.node_id == stored.node_id => {
                 point(preview.x, preview.y)
             }
+            Some(Drag::Context { id, delta, .. })
+                if graph.context_map().memberships.get(&stored.node_id) == Some(&id) =>
+            {
+                point(stored.x, stored.y) + delta
+            }
             _ => point(stored.x, stored.y),
         }
+    }
+
+    fn context_at(&self, local: Coord, graph: &Graph) -> Option<Uuid> {
+        let boundaries = context_map::context_bounds(graph, self);
+        let world = self.transform.unproject(local);
+        boundaries
+            .iter()
+            .rev()
+            .find(|(_, bounds)| {
+                context_map::context_header(**bounds, self.transform).contains(&local)
+            })
+            .or_else(|| {
+                boundaries
+                    .iter()
+                    .rev()
+                    .find(|(_, bounds)| bounds.contains(&world))
+            })
+            .map(|(&id, _)| id)
     }
 
     fn hit(
@@ -150,35 +199,61 @@ impl Viewport {
         window_position: Point<Pixels>,
         graph: &Graph,
         window: &Window,
+        shift: bool,
     ) -> Option<Selection> {
         let local = self.local(window_position);
         let world = self.transform.unproject(local);
         let half = node_half_size(graph.mode());
         if let Some(position) = graph.positions().values().rev().find(|position| {
-            let delta = self.position(position) - world;
+            let delta = self.position(graph, position) - world;
             delta.x.abs() <= half.x && delta.y.abs() <= half.y
         }) {
             return Some(Selection::Node(position.node_id));
         }
 
-        let curves = edge_curves(graph, self);
-        let label = curves.iter().rev().find(|(edge, curve)| {
-            let delta = curve.label() - local;
-            delta.x.abs() <= 87.5 && delta.y.abs() <= 9.0 && {
+        let boundaries = context_map::context_bounds(graph, self);
+        if let Some((id, _)) = boundaries.iter().rev().find(|(_, bounds)| {
+            context_map::context_header(**bounds, self.transform).contains(&local)
+        }) {
+            return Some(Selection::Context(*id));
+        }
+
+        let edges = edge_curves(graph, self)
+            .into_iter()
+            .map(|(edge, curve)| CanvasEdge::business(graph.mode(), edge, curve))
+            .chain(context_map::context_edges(graph, self, &boundaries))
+            .collect::<Vec<_>>();
+        let label = edges.iter().rev().find(|edge| {
+            let delta = edge.curve.label() - local;
+            let (max_x, max_y) = if edge.context() {
+                (190.0, 32.0)
+            } else {
+                (87.5, 9.0)
+            };
+            delta.x.abs() <= max_x && delta.y.abs() <= max_y && {
                 let width = shape(
-                    &caption(&edge.label),
+                    &edge.label,
                     px(11.),
                     black(),
                     &window.text_style().font(),
                     window,
                 )
                 .width();
-                label_bounds(pixel(curve.label()), width).contains(&pixel(local))
+                edge.label_area(width).contains(&pixel(local))
             }
         });
-        label
-            .or_else(|| curves.iter().rev().find(|(_, curve)| curve.hit(local)))
-            .map(|(edge, _)| Selection::Edge(edge.id))
+        if let Some(edge) = label.or_else(|| edges.iter().rev().find(|edge| edge.curve.hit(local)))
+        {
+            return Some(edge.item);
+        }
+        if shift {
+            return None;
+        }
+        boundaries
+            .iter()
+            .rev()
+            .find(|(_, bounds)| bounds.contains(&world))
+            .map(|(id, _)| Selection::Context(*id))
     }
 }
 
@@ -190,9 +265,100 @@ impl Editor {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.alignment_toolbar(cx))
+            .child(self.canvas_toolbar(cx))
             .child(self.graph_canvas(cx))
             .children((self.graph.mode() == ProjectMode::Ddd).then(|| legend(cx)))
+    }
+
+    fn canvas_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let connecting = self.context_connection.is_some();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(self.alignment_menu(cx))
+            .when(self.graph.mode() == ProjectMode::Ddd, |toolbar| {
+                toolbar.child(
+                    Button::new("connect-contexts")
+                        .label(if connecting {
+                            "キャンセル"
+                        } else {
+                            "矢印を追加"
+                        })
+                        .small()
+                        .outline()
+                        .tooltip("キャンバス上のコンテキストをつなぐ")
+                        .disabled(
+                            self.busy
+                                || self.viewport.is_dragging()
+                                || self.graph.context_map().contexts.len() < 2,
+                        )
+                        .on_click(cx.listener(|editor, _, window, cx| {
+                            editor.toggle_context_connection(window, cx)
+                        })),
+                )
+            })
+            .children(self.context_connection.map(|connection| {
+                let instruction = match connection {
+                    ContextConnection::Source => "始点のコンテキストを選択",
+                    ContextConnection::Target(_) => "終点のコンテキストを選択",
+                };
+                Label::new(instruction).text_sm()
+            }))
+    }
+
+    fn toggle_context_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_connection.take().is_none() {
+            if self.form.as_ref().is_some_and(|form| form.dirty(cx)) {
+                self.show_error("詳細フォームの入力を反映するか、取り消してください", cx);
+                return;
+            }
+            self.context_connection = Some(match self.selection() {
+                Some(Selection::Context(source)) => ContextConnection::Target(source),
+                _ => ContextConnection::Source,
+            });
+            self.canvas_focus.focus(window, cx);
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn pick_context_endpoint(
+        &mut self,
+        connection: ContextConnection,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match connection {
+            ContextConnection::Source => {
+                if self.select(Some(Selection::Context(id)), false, window, cx) {
+                    self.context_connection = Some(ContextConnection::Target(id));
+                    self.canvas_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextConnection::Target(source) if id == source => {
+                self.show_error("終点には別のコンテキストを選んでください", cx);
+            }
+            ContextConnection::Target(_) => {
+                if self.change_selection(
+                    Some(Selection::ContextRelation(Uuid::new_v4())),
+                    BTreeSet::new(),
+                    true,
+                    Some(id),
+                    window,
+                    cx,
+                ) {
+                    self.context_sidebar = true;
+                }
+            }
+        }
     }
 
     fn graph_canvas(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -209,6 +375,9 @@ impl Editor {
             .overflow_hidden()
             .bg(cx.theme().muted)
             .track_focus(&self.canvas_focus)
+            .when(self.context_connection.is_some(), |canvas| {
+                canvas.cursor(CursorStyle::Crosshair)
+            })
             .on_key_down(cx.listener(Self::canvas_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_down))
             .on_mouse_move(cx.listener(|editor, event: &MouseMoveEvent, window, cx| {
@@ -358,9 +527,40 @@ impl Editor {
         if self.busy {
             return;
         }
-        let item = self.viewport.hit(event.position, &self.graph, window);
         let start = self.viewport.local(event.position);
+        if let Some(connection) = self.context_connection {
+            if let Some(id) = self.viewport.context_at(start, &self.graph) {
+                self.pick_context_endpoint(connection, id, window, cx);
+            } else {
+                self.viewport.drag = Some(Drag::Pan {
+                    start,
+                    pan: self.viewport.transform.pan,
+                });
+                self.canvas_focus.focus(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if !event.modifiers.shift
+            && let Some(Selection::Context(id)) = self.selection()
+            && let Some(&bounds) = context_map::context_bounds(&self.graph, &self.viewport).get(&id)
+            && context_map::resize_handle(bounds, self.viewport.transform).contains(&start)
+        {
+            self.viewport.drag = Some(Drag::ResizeContext {
+                id,
+                start: self.viewport.transform.unproject(start),
+                initial: bounds,
+                minimum: context_map::minimum_size(&self.graph, &self.viewport, id, bounds.origin),
+                preview: bounds,
+            });
+            self.canvas_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let shift = event.modifiers.shift;
+        let item = self
+            .viewport
+            .hit(event.position, &self.graph, window, shift);
         self.viewport.drag = match item {
             None if shift => Some(Drag::Select { start, end: start }),
             None => Some(Drag::Pan {
@@ -386,6 +586,25 @@ impl Editor {
                         preview: initial,
                         offset,
                     })
+                } else if let Selection::Context(id) = item {
+                    Some(Drag::Context {
+                        id,
+                        origin: self
+                            .graph
+                            .context_map()
+                            .positions
+                            .get(&id)
+                            .filter(|position| position.size.is_some())
+                            .map_or_else(
+                                || {
+                                    context_map::context_bounds(&self.graph, &self.viewport)[&id]
+                                        .origin
+                                },
+                                |position| point(position.x, position.y),
+                            ),
+                        start: self.viewport.transform.unproject(start),
+                        delta: point(0.0, 0.0),
+                    })
                 } else {
                     None
                 }
@@ -404,8 +623,15 @@ impl Editor {
         if event.keystroke.key != "escape" || self.busy {
             return;
         }
+        if self.context_connection.take().is_some() {
+            self.viewport.cancel_drag();
+            self.error = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         match self.viewport.drag {
-            Some(Drag::Select { .. }) => {
+            Some(Drag::Select { .. } | Drag::Context { .. } | Drag::ResizeContext { .. }) => {
                 self.viewport.cancel_drag();
                 cx.notify();
             }
@@ -427,6 +653,22 @@ impl Editor {
         match &mut self.viewport.drag {
             Some(Drag::Pan { start, pan }) => self.viewport.transform.pan = *pan + local - *start,
             Some(Drag::Select { end, .. }) => *end = local,
+            Some(Drag::Context { start, delta, .. }) => {
+                *delta = self.viewport.transform.unproject(local) - *start;
+            }
+            Some(Drag::ResizeContext {
+                start,
+                initial,
+                minimum,
+                preview,
+                ..
+            }) => {
+                let delta = self.viewport.transform.unproject(local) - *start;
+                preview.size = size(
+                    (initial.size.width + delta.x).max(minimum.width),
+                    (initial.size.height + delta.y).max(minimum.height),
+                );
+            }
             Some(Drag::Node {
                 initial,
                 preview,
@@ -452,6 +694,60 @@ impl Editor {
                 match self.graph.put_position(preview) {
                     Ok(()) => {
                         self.invalidate_alignment(preview.node_id);
+                        self.refresh_positions_dirty();
+                        self.status = None;
+                    }
+                    Err(error) => self.show_error(format!("{error:#}"), cx),
+                }
+            }
+            Some(Drag::Context {
+                id, origin, delta, ..
+            }) if delta.x.hypot(delta.y) > MOVE_THRESHOLD => {
+                let position = origin + delta;
+                match self.graph.move_context(
+                    ContextPosition {
+                        context_id: id,
+                        x: position.x,
+                        y: position.y,
+                        size: self
+                            .graph
+                            .context_map()
+                            .positions
+                            .get(&id)
+                            .and_then(|position| position.size),
+                    },
+                    delta.x,
+                    delta.y,
+                ) {
+                    Ok(moved) => {
+                        for id in moved {
+                            self.invalidate_alignment(id);
+                        }
+                        self.refresh_positions_dirty();
+                        self.status = None;
+                    }
+                    Err(error) => self.show_error(format!("{error:#}"), cx),
+                }
+            }
+            Some(Drag::ResizeContext {
+                id,
+                initial,
+                preview,
+                ..
+            }) if (preview.size.width - initial.size.width)
+                .hypot(preview.size.height - initial.size.height)
+                > MOVE_THRESHOLD =>
+            {
+                match self.graph.put_context_position(ContextPosition {
+                    context_id: id,
+                    x: preview.origin.x,
+                    y: preview.origin.y,
+                    size: Some(ContextSize {
+                        width: preview.size.width,
+                        height: preview.size.height,
+                    }),
+                }) {
+                    Ok(()) => {
                         self.refresh_positions_dirty();
                         self.status = None;
                     }
@@ -500,6 +796,8 @@ struct Scene {
     mode: ProjectMode,
     transform: Transform,
     background: CanvasBackground,
+    contexts: Vec<context_map::CanvasContext>,
+    context_resize_visible: bool,
     nodes: Vec<CanvasNode>,
     edges: Vec<CanvasEdge>,
     selection_box: Option<Bounds<f64>>,
@@ -513,10 +811,51 @@ struct CanvasNode {
 }
 
 struct CanvasEdge {
+    item: Selection,
     curve: Curve,
     label: SharedString,
     selected: bool,
     dashed: bool,
+    arrow: bool,
+}
+
+impl CanvasEdge {
+    fn business(mode: ProjectMode, edge: &Edge, curve: Curve) -> Self {
+        Self {
+            item: Selection::Edge(edge.id),
+            curve,
+            label: caption(&edge.label),
+            selected: false,
+            dashed: mode == ProjectMode::Ddd && edge.event_storming_relation.is_none(),
+            arrow: true,
+        }
+    }
+
+    fn label_area(&self, text_width: Pixels) -> Bounds<Pixels> {
+        let center = pixel(self.curve.label());
+        let mut rect = label_bounds(center, text_width);
+        let tip = pixel(self.curve.0[3]) - center;
+        let clearance = px(12.);
+        if self.context()
+            && self.arrow
+            && tip.x.abs() <= rect.size.width / 2. + clearance
+            && tip.y.abs() <= rect.size.height / 2. + clearance
+        {
+            // Leave space for the arrowhead when adjoining contexts leave little room for the label.
+            if tip.x.abs() >= tip.y.abs() {
+                let shift = rect.size.height / 2. + clearance;
+                rect.origin.y += if tip.y > px(0.) { -shift } else { shift };
+            } else {
+                let shift = rect.size.width / 2. + clearance;
+                rect.origin.x += if tip.x < px(0.) { shift } else { -shift };
+            }
+        }
+        rect
+    }
+
+    fn context(&self) -> bool {
+        matches!(self.item, Selection::ContextRelation(_))
+    }
 }
 
 impl Scene {
@@ -532,7 +871,7 @@ impl Scene {
             .positions()
             .values()
             .filter_map(|position| {
-                let center = transform.project(viewport.position(position));
+                let center = transform.project(viewport.position(graph, position));
                 if center.x >= -margin
                     && center.x <= extent.x + margin
                     && center.y >= -margin
@@ -554,20 +893,38 @@ impl Scene {
                 }
             })
             .collect();
+        let boundaries = context_map::context_bounds(graph, viewport);
+        let contexts = boundaries
+            .iter()
+            .map(|(id, bounds)| {
+                let context = &graph.context_map().contexts[id];
+                let title = context.domain.map_or_else(
+                    || context.name.clone(),
+                    |kind| format!("{} · {}", context.name, kind.label()),
+                );
+                context_map::CanvasContext {
+                    bounds: *bounds,
+                    title: caption(&title),
+                    selected: editor.selection() == Some(Selection::Context(*id)),
+                }
+            })
+            .collect();
         let edges = edge_curves(graph, viewport)
             .into_iter()
-            .filter(|(_, curve)| curve.visible(extent))
-            .map(|(edge, curve)| CanvasEdge {
-                curve,
-                label: caption(&edge.label),
-                selected: editor.selection() == Some(Selection::Edge(edge.id)),
-                dashed: mode == ProjectMode::Ddd && edge.event_storming_relation.is_none(),
+            .map(|(edge, curve)| CanvasEdge::business(mode, edge, curve))
+            .chain(context_map::context_edges(graph, viewport, &boundaries))
+            .filter(|edge| edge.curve.visible(extent))
+            .map(|mut edge| {
+                edge.selected = editor.selection() == Some(edge.item);
+                edge
             })
             .collect();
         Self {
             mode,
             transform,
             background: editor.display_settings.canvas_background,
+            contexts,
+            context_resize_visible: editor.context_connection.is_none(),
             nodes,
             edges,
             selection_box: match viewport.drag {
@@ -676,8 +1033,8 @@ fn edge_curves<'a>(graph: &'a Graph, viewport: &Viewport) -> Vec<(&'a Edge, Curv
     let mut curves = Vec::with_capacity(graph.edges().len());
     let half = node_half_size(graph.mode());
     for ((first, second), group) in groups {
-        let first_pos = viewport.position(&graph.positions()[&first]);
-        let second_pos = viewport.position(&graph.positions()[&second]);
+        let first_pos = viewport.position(graph, &graph.positions()[&first]);
+        let second_pos = viewport.position(graph, &graph.positions()[&second]);
         let vector = second_pos - first_pos;
         let length = vector.x.hypot(vector.y);
         let middle = (group.len() - 1) as f64 / 2.0;
@@ -846,11 +1203,17 @@ fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &m
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         draw_background(scene, bounds, edge_color, window);
+        for context in &scene.contexts {
+            context_map::draw_boundary(context, scene.transform, origin, window, cx);
+        }
+        let context_color: Hsla = rgb(context_map::CONTEXT_COLOR).into();
 
         for edge in &scene.edges {
             let [_, _, b, end] = edge.curve.0;
             let color = if edge.selected {
                 selected_color
+            } else if edge.context() {
+                context_color
             } else {
                 edge_color
             };
@@ -860,6 +1223,9 @@ fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &m
                 window.paint_path(path, color);
             }
 
+            if !edge.arrow {
+                continue;
+            }
             let tangent = end - b;
             let unit = tangent / tangent.x.hypot(tangent.y).max(0.000_001);
             let base = end - unit * 10.0;
@@ -880,18 +1246,29 @@ fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &m
             } else {
                 text_color
             };
-            let center = origin + pixel(edge.curve.label());
             let line = shape(&edge.label, px(11.), color, &font, window);
-            let rect = label_bounds(center, line.width());
+            let mut rect = edge.label_area(line.width());
+            rect.origin += origin;
             window.paint_quad(quad(
                 rect,
                 px(4.),
                 node_color,
                 px(1.),
-                border,
+                if edge.context() {
+                    context_color
+                } else {
+                    border
+                },
                 BorderStyle::Solid,
             ));
-            paint_text(line, center, rect.size.width - px(10.), px(16.), window, cx);
+            paint_text(
+                line,
+                rect.center(),
+                rect.size.width - px(10.),
+                px(16.),
+                window,
+                cx,
+            );
         }
 
         let half = node_half_size(scene.mode);
@@ -929,6 +1306,11 @@ fn draw_scene(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &m
                     paint_text(line, center, width - px(12. * scale), height, window, cx);
                 }
             }
+        }
+        if scene.context_resize_visible
+            && let Some(context) = scene.contexts.iter().find(|context| context.selected)
+        {
+            context_map::draw_resize_handle(context, scene.transform, origin, window, cx);
         }
         if let Some(selection) = scene.selection_box {
             window.paint_quad(quad(
@@ -1714,7 +2096,8 @@ mod tests {
                                 .project(point(position.x, position.y + 30.)),
                         );
                     assert!(
-                        viewport.hit(start, &state.graph, window) == Some(Selection::Node(event))
+                        viewport.hit(start, &state.graph, window, false)
+                            == Some(Selection::Node(event))
                     );
                     window.drag(start, start + point(px(12.), px(18.)), cx);
                     assert!(editor.read(cx).graph.positions()[&event].y > position.y);

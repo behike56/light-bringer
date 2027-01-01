@@ -36,6 +36,8 @@ struct Head {
     revision: i64,
     mode: ProjectMode,
     content_hash: String,
+    #[serde(skip_serializing)]
+    context_map: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -136,6 +138,11 @@ impl Neo4j {
             "期待リビジョンには 0 以上の整数を指定してください"
         );
         let content_hash = graph_hash(graph)?;
+        let context_map = if graph.context_map().is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&graph.context_map().records())?)
+        };
         // Build parameters before taking the write lock.
         let nodes = graph
             .nodes()
@@ -237,6 +244,7 @@ impl Neo4j {
         tx.query(cypher::DELETE_STALE_NODES, scope)?;
         let (recorded,): (i64,) = tx.query(cypher::FINISH_PUBLICATION, json!({
             "project_id": self.project_id, "mode": graph.mode(), "revision": revision,
+            "context_map": context_map,
             "request_id": request_id, "expected_revision": expected_revision, "content_hash": content_hash,
         }))?.one()?;
         ensure!(recorded == revision, "公開リビジョンを記録できませんでした");
@@ -284,7 +292,12 @@ impl Neo4j {
                 serde_json::from_value::<Edge>(edge).context("Neo4j の関係を読み戻せません")
             })
             .collect::<Result<Vec<_>>>()?;
-        let graph = Graph::from_records(head.mode, node_records, edge_records, positions)?;
+        let mut graph = Graph::from_records(head.mode, node_records, edge_records, positions)?;
+        if let Some(data) = &head.context_map {
+            graph = graph
+                .with_context_map(serde_json::from_str(data)?)
+                .context("Neo4j のコンテキストマップを読み戻せません")?;
+        }
         ensure!(
             graph_hash(&graph)? == head.content_hash,
             "Neo4j の内容が公開時のハッシュと一致しません"
@@ -362,12 +375,17 @@ fn read_source(path: &Path) -> Result<(u32, Graph)> {
 
 fn graph_hash(graph: &Graph) -> Result<String> {
     // Hash the normalized records in UUID order, independently of the exchange format version.
-    let encoded = serde_json::to_vec(&(
+    let business_graph = (
         graph.mode(),
         graph.nodes(),
         graph.edges(),
         graph.positions(),
-    ))?;
+    );
+    let encoded = if graph.context_map().is_empty() {
+        serde_json::to_vec(&business_graph)?
+    } else {
+        serde_json::to_vec(&(business_graph, graph.context_map().records()))?
+    };
     Ok(Sha256::digest(encoded)
         .iter()
         .map(|byte| format!("{byte:02x}"))

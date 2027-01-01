@@ -610,3 +610,108 @@ fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version()
     assert_eq!(project.reload()?.0, graph);
     Ok(())
 }
+
+#[test]
+fn context_mapping_round_trips_and_context_deletion_preserves_the_business_graph() -> Result<()> {
+    use crate::graph::{
+        BoundedContext, ContextPattern, ContextPosition, ContextRelation, ContextSize, DomainKind,
+    };
+
+    let dir = tempdir()?;
+    let db = dir.path().join("mapping.sqlite");
+    let container = dir.path().join("mapping.lbproj");
+    let json_path = dir.path().join("mapping.json");
+    let (business_graph, order, line) = sample()?;
+    let storage = SqliteProject::create(&db, &business_graph)?;
+    assert_eq!(
+        Connection::open(&db)?.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+        2
+    );
+
+    let mut graph = business_graph.clone();
+    graph.set_mode(ProjectMode::Ddd);
+    let sales = Uuid::new_v4();
+    let stock = Uuid::new_v4();
+    for (id, name, domain) in [
+        (sales, "受注", DomainKind::Core),
+        (stock, "在庫", DomainKind::Supporting),
+    ] {
+        graph.put_context(BoundedContext {
+            id,
+            name: name.into(),
+            domain: Some(domain),
+            description: Some("責務".into()),
+            source_reference: None,
+        })?;
+    }
+    graph.set_context_membership(order, Some(sales))?;
+    graph.set_context_membership(line, Some(stock))?;
+    let relation = ContextRelation {
+        id: Uuid::new_v4(),
+        source_id: sales,
+        target_id: stock,
+        label: "在庫引当の連携".into(),
+        pattern: ContextPattern::CustomerSupplier,
+        note: Some("引当結果を連携する".into()),
+        source_reference: Some("連携仕様".into()),
+    };
+    graph.put_context_relation(relation.clone())?;
+    let invalid = ContextRelation {
+        target_id: sales,
+        ..relation.clone()
+    };
+    assert!(graph.put_context_relation(invalid).is_err());
+
+    let previous = graph.positions()[&order];
+    let position = ContextPosition {
+        context_id: sales,
+        x: -12.5,
+        y: 228.125,
+        size: Some(ContextSize {
+            width: 267.625,
+            height: 183.5,
+        }),
+    };
+    assert_eq!(graph.move_context(position, -30.5, 85.125)?, vec![order]);
+    assert_eq!(graph.positions()[&order].x, previous.x - 30.5);
+    assert_eq!(graph.positions()[&order].y, previous.y + 85.125);
+    assert_eq!(graph.positions()[&line], business_graph.positions()[&line]);
+
+    storage.save(&graph, CanvasView::default())?;
+    assert_eq!(crate::storage::read_snapshot(&db)?.0, 3);
+    assert_eq!(storage.reload()?.0, graph);
+
+    let project = ProjectFile::create(&container, &graph, CanvasView::default())?;
+    drop(project);
+    let (project, reopened, _) = ProjectFile::open(&container)?;
+    assert_eq!(reopened, graph);
+    exchange::write(&json_path, &project.saved_graph()?)?;
+    assert_eq!(exchange::read_snapshot(&json_path)?, (3, graph.clone()));
+    let mut broken: serde_json::Value = serde_json::from_slice(&fs::read(&json_path)?)?;
+    broken["context_map"]["positions"][0]["context_id"] = json!(Uuid::new_v4());
+    fs::write(&json_path, serde_json::to_vec(&broken)?)?;
+    assert!(
+        format!("{:#}", exchange::read(&json_path).unwrap_err()).contains("配置するコンテキスト")
+    );
+    broken["context_map"]["positions"][0]["context_id"] = json!(sales);
+    broken["context_map"]["positions"][0]["size"]["width"] = json!(0);
+    fs::write(&json_path, serde_json::to_vec(&broken)?)?;
+    assert!(format!("{:#}", exchange::read(&json_path).unwrap_err()).contains("幅と高さ"));
+    broken["context_map"]["positions"][0]["size"]["width"] = json!(267.625);
+    broken["context_map"]["memberships"][0]["context_id"] = json!(Uuid::new_v4());
+    fs::write(&json_path, serde_json::to_vec(&broken)?)?;
+    assert!(format!("{:#}", exchange::read(&json_path).unwrap_err()).contains("所属先"));
+
+    graph.remove_context(sales);
+    assert!(!graph.context_map().positions.contains_key(&sales));
+    assert_eq!(graph.nodes(), business_graph.nodes());
+    assert_eq!(graph.edges(), business_graph.edges());
+    assert!(!graph.context_map().memberships.contains_key(&order));
+    assert!(graph.context_map().relations.is_empty());
+    graph.remove_node(line);
+    assert!(graph.context_map().memberships.is_empty());
+    graph.remove_context(stock);
+    storage.save(&graph, CanvasView::default())?;
+    assert_eq!(storage.read()?, graph);
+    Ok(())
+}

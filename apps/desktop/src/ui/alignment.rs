@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable,
+        Disableable, Sizable,
         button::Button,
         menu::{DropdownMenu, PopupMenuItem},
     },
@@ -152,58 +152,48 @@ impl Editor {
         self.project.is_some() && !self.busy && !self.viewport.is_dragging()
     }
 
-    pub(super) fn alignment_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn alignment_menu(&self, cx: &Context<Self>) -> impl IntoElement {
         let editor = cx.entity().downgrade();
-        div()
-            .flex_shrink_0()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("align-cards")
-                    .label("整列")
-                    .small()
-                    .outline()
-                    .tooltip("Shiftを押しながらクリック、または空白をドラッグして複数選択")
-                    .disabled(!self.can_arrange())
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        let Some(view) = editor.upgrade() else {
-                            return menu;
-                        };
-                        let state = view.read(cx);
-                        let can_arrange = state.can_arrange();
-                        let count = state.selected_card_count();
-                        let can_undo = can_arrange && state.alignment_change.is_some();
-                        for group in Alignment::GROUPS {
-                            for &(label, alignment) in group {
-                                let editor = editor.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label)
-                                        .disabled(!can_arrange || count < alignment.minimum_count())
-                                        .on_click(move |_, _, cx| {
-                                            editor
-                                                .update(cx, |editor, cx| {
-                                                    editor.align(alignment, cx)
-                                                })
-                                                .ok();
-                                        }),
-                                );
-                            }
-                            menu = menu.separator();
-                        }
+        Button::new("align-cards")
+            .label("整列")
+            .small()
+            .outline()
+            .tooltip("Shiftを押しながらクリック、または空白をドラッグして複数選択")
+            .disabled(!self.can_arrange())
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(view) = editor.upgrade() else {
+                    return menu;
+                };
+                let state = view.read(cx);
+                let can_arrange = state.can_arrange();
+                let count = state.selected_card_count();
+                let can_undo = can_arrange && state.alignment_change.is_some();
+                for group in Alignment::GROUPS {
+                    for &(label, alignment) in group {
                         let editor = editor.clone();
-                        menu.item(
-                            PopupMenuItem::new("整列を取り消す")
-                                .disabled(!can_undo)
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .disabled(!can_arrange || count < alignment.minimum_count())
                                 .on_click(move |_, _, cx| {
                                     editor
-                                        .update(cx, |editor, cx| editor.undo_alignment(cx))
+                                        .update(cx, |editor, cx| editor.align(alignment, cx))
                                         .ok();
                                 }),
-                        )
-                    }),
-            )
+                        );
+                    }
+                    menu = menu.separator();
+                }
+                let editor = editor.clone();
+                menu.item(
+                    PopupMenuItem::new("整列を取り消す")
+                        .disabled(!can_undo)
+                        .on_click(move |_, _, cx| {
+                            editor
+                                .update(cx, |editor, cx| editor.undo_alignment(cx))
+                                .ok();
+                        }),
+                )
+            })
     }
 
     fn align(&mut self, alignment: Alignment, cx: &mut Context<Self>) {

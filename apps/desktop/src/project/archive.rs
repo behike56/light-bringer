@@ -141,6 +141,10 @@ pub(super) fn read(file: &mut File) -> Result<(u32, Graph, CanvasView)> {
         sqlite.positions() == json.positions(),
         "project.sqlite と graph.json の node_positions が一致しません"
     );
+    ensure!(
+        sqlite.context_map() == json.context_map(),
+        "project.sqlite と graph.json のコンテキストマップが一致しません"
+    );
     Ok((sqlite_version, sqlite, view))
 }
 

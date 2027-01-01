@@ -8,14 +8,23 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::graph::{Edge, Graph, Node, Position, ProjectMode};
+use crate::graph::{ContextMapRecords, Edge, Graph, Node, Position, ProjectMode};
 
-const FORMAT_VERSION: u32 = 2;
+pub const CONTEXT_MAP_VERSION: u32 = 3;
+
+pub fn snapshot_version(graph: &Graph) -> u32 {
+    if graph.context_map().is_empty() {
+        2
+    } else {
+        CONTEXT_MAP_VERSION
+    }
+}
 
 #[derive(Deserialize)]
 struct ImportData {
     format_version: u32,
     mode: Option<ProjectMode>,
+    context_map: Option<ContextMapRecords>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     node_positions: Vec<Position>,
@@ -25,6 +34,8 @@ struct ImportData {
 struct ExportData<'a> {
     format_version: u32,
     mode: ProjectMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_map: Option<ContextMapRecords>,
     nodes: Vec<&'a Node>,
     edges: Vec<&'a Edge>,
     node_positions: Vec<&'a Position>,
@@ -39,7 +50,7 @@ pub fn read_snapshot(path: &Path) -> Result<(u32, Graph)> {
     let mut data: ImportData =
         serde_json::from_reader(BufReader::new(file)).context("JSON の読み込みに失敗しました")?;
     ensure!(
-        matches!(data.format_version, 1 | FORMAT_VERSION),
+        matches!(data.format_version, 1..=CONTEXT_MAP_VERSION),
         "未対応の JSON 形式バージョンです（{}）",
         data.format_version
     );
@@ -52,9 +63,22 @@ pub fn read_snapshot(path: &Path) -> Result<(u32, Graph)> {
         }
         ProjectMode::Free
     } else {
-        data.mode.context("JSON 形式 2 には mode が必要です")?
+        data.mode.context("JSON 形式 2 以降には mode が必要です")?
     };
-    let graph = Graph::from_records(mode, data.nodes, data.edges, data.node_positions)?;
+    let mut graph = Graph::from_records(mode, data.nodes, data.edges, data.node_positions)?;
+    if data.format_version == CONTEXT_MAP_VERSION {
+        graph = graph
+            .with_context_map(
+                data.context_map
+                    .context("JSON 形式 3 には context_map が必要です")?,
+            )
+            .context("コンテキストマップの検証に失敗しました")?;
+    } else {
+        ensure!(
+            data.context_map.is_none(),
+            "context_map には JSON 形式 3 が必要です"
+        );
+    }
     Ok((data.format_version, graph))
 }
 
@@ -73,7 +97,8 @@ pub fn write(path: &Path, graph: &Graph) -> Result<()> {
 
 pub fn encode(mut writer: impl Write, graph: &Graph) -> Result<()> {
     let data = ExportData {
-        format_version: FORMAT_VERSION,
+        format_version: snapshot_version(graph),
+        context_map: (!graph.context_map().is_empty()).then(|| graph.context_map().records()),
         mode: graph.mode(),
         nodes: graph.nodes().values().collect(),
         edges: graph.edges().values().collect(),

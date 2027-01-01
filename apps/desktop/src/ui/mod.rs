@@ -25,13 +25,16 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::{
-    graph::{Graph, Position, ProjectMode, card_label},
+    graph::{ContextPosition, Graph, Position, ProjectMode, card_label},
     project::{CanvasView, ProjectFile},
 };
 
 use self::{
-    alignment::AlignmentChange, canvas::Viewport, display_settings::DisplaySettings,
-    files::Command, form::Form,
+    alignment::AlignmentChange,
+    canvas::{ContextConnection, Viewport},
+    display_settings::DisplaySettings,
+    files::Command,
+    form::Form,
 };
 
 gpui_kit::actions!(
@@ -53,6 +56,8 @@ gpui_kit::actions!(
 enum Selection {
     Node(Uuid),
     Edge(Uuid),
+    Context(Uuid),
+    ContextRelation(Uuid),
 }
 
 struct Editor {
@@ -60,16 +65,19 @@ struct Editor {
     canvas_focus: FocusHandle,
     inspector_focus: FocusHandle,
     sidebar_visible: bool,
+    context_sidebar: bool,
     inspector_visible: bool,
     project: Option<Arc<ProjectFile>>,
     graph: Graph,
     form: Option<Form>,
     multi_selection: BTreeSet<Uuid>,
     viewport: Viewport,
+    context_connection: Option<ContextConnection>,
     display_settings: DisplaySettings,
     display_settings_path: Option<PathBuf>,
     alignment_change: Option<AlignmentChange>,
     saved_positions: BTreeMap<Uuid, Position>,
+    saved_context_positions: BTreeMap<Uuid, ContextPosition>,
     saved_canvas_view: CanvasView,
     positions_dirty: bool,
     content_dirty: bool,
@@ -202,16 +210,19 @@ impl Editor {
             canvas_focus: cx.focus_handle(),
             inspector_focus: cx.focus_handle(),
             sidebar_visible: true,
+            context_sidebar: false,
             inspector_visible: true,
             project: None,
             graph: Graph::default(),
             form: None,
             multi_selection: BTreeSet::new(),
             viewport: Viewport::default(),
+            context_connection: None,
             display_settings,
             display_settings_path,
             alignment_change: None,
             saved_positions: BTreeMap::new(),
+            saved_context_positions: BTreeMap::new(),
             saved_canvas_view: CanvasView::default(),
             positions_dirty: false,
             content_dirty: false,
@@ -254,11 +265,14 @@ impl Editor {
     }
 
     fn refresh_positions_dirty(&mut self) {
-        self.positions_dirty = self.graph.positions() != &self.saved_positions;
+        self.positions_dirty = self.graph.positions() != &self.saved_positions
+            || self.graph.context_map().positions != self.saved_context_positions;
     }
 
     fn mark_saved(&mut self, graph: &Graph, view: CanvasView) {
         self.saved_positions.clone_from(graph.positions());
+        self.saved_context_positions
+            .clone_from(&graph.context_map().positions);
         self.saved_canvas_view = view;
         self.refresh_positions_dirty();
         self.content_dirty = false;
@@ -279,7 +293,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.change_selection(selection, BTreeSet::new(), new, window, cx)
+        self.change_selection(selection, BTreeSet::new(), new, None, window, cx)
     }
 
     fn select_cards(
@@ -296,7 +310,7 @@ impl Editor {
                 cx,
             )
         } else {
-            self.change_selection(None, cards, false, window, cx)
+            self.change_selection(None, cards, false, None, window, cx)
         }
     }
 
@@ -313,6 +327,7 @@ impl Editor {
         selection: Option<Selection>,
         cards: BTreeSet<Uuid>,
         new: bool,
+        target: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -330,10 +345,19 @@ impl Editor {
             return false;
         }
         let source = match self.selection() {
-            Some(Selection::Node(id)) if new => Some(id),
+            Some(Selection::Node(id)) if new && matches!(selection, Some(Selection::Edge(_))) => {
+                Some(id)
+            }
+            Some(Selection::Context(id))
+                if new && matches!(selection, Some(Selection::ContextRelation(_))) =>
+            {
+                Some(id)
+            }
             _ => None,
         };
-        self.form = selection.map(|item| Form::new(item, &self.graph, source, window, cx));
+        self.form =
+            selection.map(|item| Form::new(item, &self.graph, [source, target], window, cx));
+        self.context_connection = None;
         self.multi_selection = cards;
         if new && let Some(form) = &self.form {
             form.focus(window, cx);
@@ -365,7 +389,7 @@ impl Editor {
             .form
             .as_ref()
             .filter(|form| form.exists())
-            .map(|form| Form::new(form.selection, &self.graph, None, window, cx));
+            .map(|form| Form::new(form.selection, &self.graph, [None; 2], window, cx));
         self.error = None;
         cx.notify();
     }
@@ -382,10 +406,15 @@ impl Editor {
             return;
         }
         self.viewport.cancel_drag();
+        self.context_connection = None;
         self.graph.set_mode(mode);
         self.form = self
             .selection()
-            .map(|item| Form::new(item, &self.graph, None, window, cx));
+            .filter(|item| {
+                mode == ProjectMode::Ddd
+                    || !matches!(item, Selection::Context(_) | Selection::ContextRelation(_))
+            })
+            .map(|item| Form::new(item, &self.graph, [None; 2], window, cx));
         self.content_dirty = true;
         self.status = None;
         self.error = None;
@@ -409,6 +438,20 @@ impl Editor {
                 "関係を削除しますか？",
                 format!("「{}」を削除します。", self.graph.edges()[&id].label),
             ),
+            Selection::Context(id) => (
+                "コンテキストを削除しますか？",
+                format!(
+                    "「{}」とコンテキスト間の関連を削除します。所属カードは未所属になります。",
+                    self.graph.context_map().contexts[&id].name
+                ),
+            ),
+            Selection::ContextRelation(id) => (
+                "コンテキスト関係を削除しますか？",
+                format!(
+                    "「{}」を削除します。",
+                    self.graph.context_map().relations[&id].label
+                ),
+            ),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -422,6 +465,7 @@ impl Editor {
         );
         self.busy = true;
         self.viewport.cancel_drag();
+        self.context_connection = None;
         cx.notify();
         cx.spawn_in(window, async move |editor, cx| {
             let answer = answer.await;
@@ -433,10 +477,14 @@ impl Editor {
                             Selection::Node(id) => {
                                 editor.graph.remove_node(id);
                                 editor.invalidate_alignment(id);
-                                editor.refresh_positions_dirty();
                             }
                             Selection::Edge(id) => editor.graph.remove_edge(id),
+                            Selection::Context(id) => editor.graph.remove_context(id),
+                            Selection::ContextRelation(id) => {
+                                editor.graph.remove_context_relation(id)
+                            }
                         }
+                        editor.refresh_positions_dirty();
                         editor.form = None;
                         editor.content_dirty = true;
                         editor.status = None;
@@ -587,13 +635,7 @@ impl Editor {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let disabled = self.busy;
         let ddd = self.graph.mode() == ProjectMode::Ddd;
-        let mut nodes: Vec<_> = self.graph.nodes().values().collect();
-        nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        let mut edges: Vec<_> = self.graph.edges().values().collect();
-        edges.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
-
         div()
             .w(px(238.))
             .flex_shrink_0()
@@ -603,6 +645,156 @@ impl Editor {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
+            .when(ddd, |sidebar| {
+                sidebar.child(
+                    div().flex().p_2().gap_1().children(
+                        [
+                            ("flow-sidebar", "フロー", false),
+                            ("context-sidebar", "コンテキストマップ", true),
+                        ]
+                        .map(|(id, label, show_contexts)| {
+                            Self::panel_toggle(id, label, self.context_sidebar == show_contexts)
+                                .tooltip(label)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |editor, _, _, cx| {
+                                    editor.context_sidebar = show_contexts;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+                )
+            })
+            .child(if ddd && self.context_sidebar {
+                self.context_list(cx).into_any_element()
+            } else {
+                self.flow_list(cx).into_any_element()
+            })
+    }
+
+    fn context_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let map = self.graph.context_map();
+        let mut contexts: Vec<_> = map.contexts.values().collect();
+        contexts.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut relations: Vec<_> = map.relations.values().collect();
+        relations.sort_by(|a, b| a.label.cmp(&b.label));
+        let sections = [
+            (
+                "contexts",
+                "コンテキスト",
+                contexts.len(),
+                Button::new("add-context")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.select(Some(Selection::Context(Uuid::new_v4())), true, window, cx);
+                    })),
+                contexts
+                    .into_iter()
+                    .map(|context| {
+                        let cards = map
+                            .memberships
+                            .values()
+                            .filter(|&&id| id == context.id)
+                            .count();
+                        let domain = context.domain.map_or("未分類", |kind| kind.label());
+                        self.list_row(
+                            Selection::Context(context.id),
+                            &context.name,
+                            format!("{domain} · カード {cards}"),
+                            cx,
+                        )
+                        .into_any_element()
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "context-relations",
+                "コンテキスト関係",
+                relations.len(),
+                Button::new("add-context-relation")
+                    .disabled(self.busy || map.contexts.len() < 2)
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.select(
+                            Some(Selection::ContextRelation(Uuid::new_v4())),
+                            true,
+                            window,
+                            cx,
+                        );
+                    })),
+                relations
+                    .into_iter()
+                    .map(|relation| {
+                        let source = &map.contexts[&relation.source_id].name;
+                        let target = &map.contexts[&relation.target_id].name;
+                        let connector = if relation.pattern.is_symmetric() {
+                            "—"
+                        } else {
+                            "→"
+                        };
+                        self.list_row(
+                            Selection::ContextRelation(relation.id),
+                            &relation.label,
+                            format!("{source} {connector} {target}"),
+                            cx,
+                        )
+                        .into_any_element()
+                    })
+                    .collect(),
+            ),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(sections.map(|(id, label, count, button, rows)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .p_3()
+                            .child(
+                                Label::new(format!("{label} {count}"))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(button.label("＋ 追加").small()),
+                    )
+                    .child(
+                        div()
+                            .id(id)
+                            .p_2()
+                            .pt_0()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(rows)
+                            .overflow_y_scrollbar(),
+                    )
+            }))
+    }
+
+    fn flow_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let disabled = self.busy;
+        let ddd = self.graph.mode() == ProjectMode::Ddd;
+        let mut nodes: Vec<_> = self.graph.nodes().values().collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        let mut edges: Vec<_> = self.graph.edges().values().collect();
+        edges.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(
                 div()
                     .flex()
@@ -720,6 +912,8 @@ impl Editor {
         let (category, id) = match item {
             Selection::Node(id) => ("node", id),
             Selection::Edge(id) => ("edge", id),
+            Selection::Context(id) => ("context", id),
+            Selection::ContextRelation(id) => ("context-relation", id),
         };
         let accent = cx.theme().accent;
         div()
@@ -782,6 +976,10 @@ impl Editor {
                 (Selection::Node(_), false, ProjectMode::Free) => "ノードを追加",
                 (Selection::Edge(_), true, _) => "関係の詳細",
                 (Selection::Edge(_), false, _) => "関係を追加",
+                (Selection::Context(_), true, _) => "コンテキストの詳細",
+                (Selection::Context(_), false, _) => "コンテキストを追加",
+                (Selection::ContextRelation(_), true, _) => "コンテキスト関係の詳細",
+                (Selection::ContextRelation(_), false, _) => "コンテキスト関係を追加",
             };
             let disabled = self.busy || !form.dirty(cx);
             pane.child(Label::new(title).font_weight(FontWeight::SEMIBOLD))

@@ -53,6 +53,8 @@ fn database(role: &str, project_id: Uuid) -> Result<Neo4j> {
 #[test]
 #[ignore = "requires a disposable Neo4j database over HTTPS"]
 fn neo4j_publication_is_atomic_idempotent_and_project_scoped() -> Result<()> {
+    use crate::graph::{BoundedContext, ContextPattern, ContextRelation, DomainKind};
+
     let project_id = Uuid::new_v4();
     let other_id = Uuid::new_v4();
     let admin = database("ADMIN", project_id)?;
@@ -84,7 +86,7 @@ fn neo4j_publication_is_atomic_idempotent_and_project_scoped() -> Result<()> {
     kept_edge.target_id = child;
     kept_edge.note = None;
     kept_edge.source_reference = None;
-    let changed = Graph::from_records(
+    let mut changed = Graph::from_records(
         ProjectMode::Ddd,
         changed_nodes,
         vec![kept_edge],
@@ -94,6 +96,30 @@ fn neo4j_publication_is_atomic_idempotent_and_project_scoped() -> Result<()> {
             y: 197.03567891234567,
         }],
     )?;
+    let sales = Uuid::new_v4();
+    let stock = Uuid::new_v4();
+    for (id, name, domain) in [
+        (sales, "受注", DomainKind::Core),
+        (stock, "在庫", DomainKind::Supporting),
+    ] {
+        changed.put_context(BoundedContext {
+            id,
+            name: name.into(),
+            domain: Some(domain),
+            description: None,
+            source_reference: None,
+        })?;
+    }
+    changed.set_context_membership(parent, Some(sales))?;
+    changed.put_context_relation(ContextRelation {
+        id: Uuid::new_v4(),
+        source_id: sales,
+        target_id: stock,
+        label: "在庫引当".into(),
+        pattern: ContextPattern::CustomerSupplier,
+        note: None,
+        source_reference: None,
+    })?;
     assert!(db.publish(&changed, 0, first_request).is_err());
     assert!(db.publish(&graph, 1, first_request).is_err());
 

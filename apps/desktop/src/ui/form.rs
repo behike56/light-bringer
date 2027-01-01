@@ -11,7 +11,10 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::graph::{CardKind, DddRelation, Edge, Graph, Node, ProjectMode, card_label};
+use crate::graph::{
+    BoundedContext, CardKind, ContextPattern, ContextRelation, DddRelation, DomainKind, Edge,
+    Graph, Node, ProjectMode, card_label,
+};
 
 use super::{Editor, Selection};
 
@@ -20,6 +23,9 @@ pub(super) struct Form {
     name: Entity<TextareaState>,
     kind: Option<Entity<TextareaState>>,
     card_kind: Option<Entity<ChoiceSelect<Option<CardKind>>>>,
+    membership: Option<Entity<ChoiceSelect<Option<Uuid>>>>,
+    domain: Option<Entity<ChoiceSelect<Option<DomainKind>>>>,
+    pattern: Option<Entity<ChoiceSelect<ContextPattern>>>,
     description: Entity<TextareaState>,
     reference: Entity<TextareaState>,
     ends: Option<[Entity<ChoiceSelect<Uuid>>; 2]>,
@@ -74,6 +80,9 @@ struct Fields {
     card_kind: Option<CardKind>,
     description: Option<String>,
     reference: Option<String>,
+    membership: Option<Uuid>,
+    domain: Option<DomainKind>,
+    pattern: ContextPattern,
     ends: [Option<Uuid>; 2],
     relation: Option<DddRelation>,
 }
@@ -82,7 +91,7 @@ impl Form {
     pub fn new(
         selection: Selection,
         graph: &Graph,
-        source: Option<Uuid>,
+        initial_ends: [Option<Uuid>; 2],
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Self {
@@ -91,6 +100,7 @@ impl Form {
                 name: node.name.clone(),
                 kind: node.kind.clone().filter(|text| !text.is_empty()),
                 card_kind: node.event_storming_kind,
+                membership: graph.context_map().memberships.get(&id).copied(),
                 description: node.description.clone().filter(|text| !text.is_empty()),
                 reference: node
                     .source_reference
@@ -109,6 +119,33 @@ impl Form {
                 relation: edge.event_storming_relation,
                 ..Fields::default()
             }),
+            Selection::Context(id) => graph.context_map().contexts.get(&id).map(|context| Fields {
+                name: context.name.clone(),
+                domain: context.domain,
+                description: context.description.clone().filter(|text| !text.is_empty()),
+                reference: context
+                    .source_reference
+                    .clone()
+                    .filter(|text| !text.is_empty()),
+                ..Fields::default()
+            }),
+            Selection::ContextRelation(id) => {
+                graph
+                    .context_map()
+                    .relations
+                    .get(&id)
+                    .map(|relation| Fields {
+                        name: relation.label.clone(),
+                        pattern: relation.pattern,
+                        description: relation.note.clone().filter(|text| !text.is_empty()),
+                        reference: relation
+                            .source_reference
+                            .clone()
+                            .filter(|text| !text.is_empty()),
+                        ends: [Some(relation.source_id), Some(relation.target_id)],
+                        ..Fields::default()
+                    })
+            }
         };
         let empty = Fields::default();
         let values = original.as_ref().unwrap_or(&empty);
@@ -170,36 +207,99 @@ impl Form {
             select
         });
 
-        let ends = matches!(selection, Selection::Edge(_)).then(|| {
+        let context_choices = || {
             let mut choices: Vec<_> = graph
-                .nodes()
+                .context_map()
+                .contexts
                 .values()
-                .map(|node| Choice {
-                    id: node.id.to_string().into(),
-                    value: node.id,
-                    title: node_choice(node, graph.mode()).into(),
+                .map(|context| {
+                    let short_id = context.id.simple().to_string();
+                    let name = format!("{}  #{}", context.name, &short_id[..8]);
+                    Choice {
+                        id: context.id.to_string().into(),
+                        value: context.id,
+                        title: name.into(),
+                    }
                 })
                 .collect();
             choices.sort_by(|a, b| a.title.cmp(&b.title));
-            [values.ends[0].or(source), values.ends[1]].map(|id| {
-                let index = choices
-                    .iter()
-                    .position(|choice| Some(choice.value) == id)
-                    .map(IndexPath::new);
-                let select = cx.new(|cx| {
-                    SelectState::new(SearchableVec::new(choices.clone()), index, window, cx)
-                        .searchable(true)
+            choices
+        };
+        let membership =
+            (kind.is_some() && graph.mode() == ProjectMode::Ddd && !graph.context_map().is_empty())
+                .then(|| {
+                    let choices = std::iter::once(choice(None, "未所属"))
+                        .chain(context_choices().into_iter().map(|item| Choice {
+                            id: item.id,
+                            value: Some(item.value),
+                            title: item.title,
+                        }))
+                        .collect();
+                    choice_select(
+                        choices,
+                        Some(values.membership),
+                        true,
+                        &mut subscriptions,
+                        window,
+                        cx,
+                    )
                 });
-                subscriptions
-                    .push(cx.subscribe(&select, |_, _, _: &SelectEvent<_>, cx| cx.notify()));
-                select
-            })
+        let domain = matches!(selection, Selection::Context(_)).then(|| {
+            let choices = std::iter::once(choice(None, "未分類"))
+                .chain(DomainKind::ALL.map(|kind| choice(Some(kind), kind.label())))
+                .collect();
+            choice_select(
+                choices,
+                Some(values.domain),
+                false,
+                &mut subscriptions,
+                window,
+                cx,
+            )
+        });
+        let pattern = matches!(selection, Selection::ContextRelation(_)).then(|| {
+            let choices = ContextPattern::ALL
+                .map(|pattern| choice(pattern, pattern.label()))
+                .into();
+            choice_select(
+                choices,
+                Some(values.pattern),
+                false,
+                &mut subscriptions,
+                window,
+                cx,
+            )
+        });
+        let ends = match selection {
+            Selection::Edge(_) => {
+                let mut choices: Vec<_> = graph
+                    .nodes()
+                    .values()
+                    .map(|node| Choice {
+                        id: node.id.to_string().into(),
+                        value: node.id,
+                        title: node_choice(node, graph.mode()).into(),
+                    })
+                    .collect();
+                choices.sort_by(|a, b| a.title.cmp(&b.title));
+                Some(choices)
+            }
+            Selection::ContextRelation(_) => Some(context_choices()),
+            _ => None,
+        }
+        .map(|choices| {
+            let [source, target] = values.ends;
+            [source.or(initial_ends[0]), target.or(initial_ends[1])]
+                .map(|id| choice_select(choices.clone(), id, true, &mut subscriptions, window, cx))
         });
         Self {
             selection,
             name,
             kind,
             card_kind,
+            membership,
+            domain,
+            pattern,
             description,
             reference,
             ends,
@@ -222,6 +322,19 @@ impl Form {
                 .as_ref()
                 .and_then(|input| optional(input.read(cx).value())),
             card_kind: self.selected_card_kind(cx),
+            membership: match &self.membership {
+                Some(select) => select.read(cx).selected_value().copied().flatten(),
+                None => self.original.as_ref().and_then(|fields| fields.membership),
+            },
+            domain: self
+                .domain
+                .as_ref()
+                .and_then(|select| select.read(cx).selected_value().copied().flatten()),
+            pattern: self
+                .pattern
+                .as_ref()
+                .and_then(|select| select.read(cx).selected_value().copied())
+                .unwrap_or_default(),
             description: optional(self.description.read(cx).value()),
             reference: optional(self.reference.read(cx).value()),
             ends: self.selected_ends(cx),
@@ -285,6 +398,7 @@ impl Form {
                     source_reference: fields.reference.clone(),
                     event_storming_kind: fields.card_kind,
                 })?;
+                graph.set_context_membership(id, fields.membership)?;
                 graph.place_unpositioned();
             }
             Selection::Edge(id) => {
@@ -298,6 +412,27 @@ impl Form {
                     event_storming_relation: fields.relation,
                 })?;
             }
+            Selection::Context(id) => graph.put_context(BoundedContext {
+                id,
+                name: fields.name.clone(),
+                domain: fields.domain,
+                description: fields.description.clone(),
+                source_reference: fields.reference.clone(),
+            })?,
+            Selection::ContextRelation(id) => {
+                if fields.name.is_empty() {
+                    fields.name = fields.pattern.label().to_owned();
+                }
+                graph.put_context_relation(ContextRelation {
+                    id,
+                    source_id: fields.ends[0].context("始点のコンテキストを選んでください")?,
+                    target_id: fields.ends[1].context("終点のコンテキストを選んでください")?,
+                    label: fields.name.clone(),
+                    pattern: fields.pattern,
+                    note: fields.description.clone(),
+                    source_reference: fields.reference.clone(),
+                })?;
+            }
         }
         if self.name.read(cx).value().as_str() != fields.name {
             self.name.update(cx, |input, cx| {
@@ -309,14 +444,19 @@ impl Form {
     }
 
     pub fn render(&self, graph: &Graph, disabled: bool, cx: &Context<Editor>) -> impl IntoElement {
-        let is_node = self.kind.is_some();
+        let context_relation = self.pattern.is_some();
         let ddd = graph.mode() == ProjectMode::Ddd;
-        let name_label = match (is_node, ddd) {
-            (true, true) => "カード名",
-            (true, false) => "ノード名",
-            (false, _) => "関係名",
+        let name_label = match self.selection {
+            Selection::Node(_) if ddd => "カード名",
+            Selection::Node(_) => "ノード名",
+            Selection::Context(_) => "コンテキスト名",
+            _ => "関係名",
         };
-        let description_label = if is_node { "説明" } else { "補足" };
+        let description_label = if self.ends.is_some() {
+            "補足"
+        } else {
+            "説明"
+        };
         let mut form = div().flex().flex_col().gap_3();
         if let Some(kind) = &self.card_kind {
             form = form.child(field(
@@ -368,21 +508,72 @@ impl Form {
                 cx,
             ));
         }
+        if let Some(select) = &self.membership {
+            form = form.child(field(
+                "所属コンテキスト",
+                Select::new(select)
+                    .id("context-membership")
+                    .w_full()
+                    .search_placeholder("コンテキストを検索")
+                    .accessibility_label("所属コンテキスト")
+                    .disabled(disabled),
+                cx,
+            ));
+        }
+        if let Some(select) = &self.domain {
+            form = form.child(field(
+                "ドメイン分類",
+                Select::new(select)
+                    .id("context-domain")
+                    .w_full()
+                    .accessibility_label("ドメイン分類")
+                    .disabled(disabled),
+                cx,
+            ));
+        }
+        if let Some(select) = &self.pattern {
+            form = form.child(field(
+                "関係パターン",
+                Select::new(select)
+                    .id("context-pattern")
+                    .w_full()
+                    .accessibility_label("関係パターン")
+                    .disabled(disabled),
+                cx,
+            ));
+        }
         if let Some([source, target]) = &self.ends {
-            for (label, select) in [("始点", source), ("終点", target)] {
+            let pattern = self
+                .pattern
+                .as_ref()
+                .and_then(|select| select.read(cx).selected_value())
+                .copied();
+            let directional =
+                pattern.is_some_and(|p| !p.is_symmetric() && p != ContextPattern::Unspecified);
+            let labels = if directional {
+                ["始点（上流）", "終点（下流）"]
+            } else {
+                ["始点", "終点"]
+            };
+            let entity_name = if context_relation {
+                "コンテキスト"
+            } else {
+                "ノード"
+            };
+            for (label, select) in labels.into_iter().zip([source, target]) {
                 form = form.child(field(
                     label,
                     Select::new(select)
                         .id(label)
                         .w_full()
-                        .placeholder("ノードを選択")
-                        .search_placeholder("ノードを検索")
+                        .placeholder(format!("{entity_name}を選択"))
+                        .search_placeholder(format!("{entity_name}を検索"))
                         .accessibility_label(label)
                         .disabled(disabled),
                     cx,
                 ));
             }
-            if ddd || self.relation.is_some() {
+            if !context_relation && (ddd || self.relation.is_some()) {
                 form = form.child(self.relation_field(graph, disabled, cx));
             }
         }
@@ -449,6 +640,39 @@ impl Form {
         }
         field("関係種別", choices, cx)
     }
+}
+
+fn choice<T>(value: T, title: impl Into<SharedString>) -> Choice<T> {
+    let title = title.into();
+    Choice {
+        id: title.clone(),
+        value,
+        title,
+    }
+}
+
+fn choice_select<T: Clone + PartialEq + 'static>(
+    choices: Vec<Choice<T>>,
+    value: Option<T>,
+    searchable: bool,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Entity<ChoiceSelect<T>> {
+    let index = choices
+        .iter()
+        .position(|item| Some(&item.value) == value.as_ref());
+    let select = cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(choices),
+            index.map(IndexPath::new),
+            window,
+            cx,
+        )
+        .searchable(searchable)
+    });
+    subscriptions.push(cx.subscribe(&select, |_, _, _: &SelectEvent<_>, cx| cx.notify()));
+    select
 }
 
 fn relation_button(

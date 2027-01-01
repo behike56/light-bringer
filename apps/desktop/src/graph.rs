@@ -1,3 +1,4 @@
+mod context_map;
 mod event_storming;
 
 use std::collections::{BTreeMap, HashSet};
@@ -6,11 +7,16 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use context_map::{
+    BoundedContext, ContextMapRecords, ContextPattern, ContextPosition, ContextRelation,
+    ContextSize, DomainKind,
+};
 pub use event_storming::{CardKind, DddRelation, ProjectMode, card_label};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
     mode: ProjectMode,
+    context_map: context_map::ContextMap,
     nodes: BTreeMap<Uuid, Node>,
     edges: BTreeMap<Uuid, Edge>,
     positions: BTreeMap<Uuid, Position>,
@@ -216,6 +222,7 @@ impl Graph {
 
     pub fn remove_node(&mut self, id: Uuid) {
         self.nodes.remove(&id);
+        self.context_map.memberships.remove(&id);
         self.edges.retain(|_, edge| !connects(edge, id));
         self.positions.remove(&id);
     }

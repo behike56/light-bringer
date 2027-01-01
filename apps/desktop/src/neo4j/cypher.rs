@@ -20,7 +20,7 @@ pub(super) const INSTALL_SCHEMA: &str = "
 
 pub(super) const HEAD: &str = "
     OPTIONAL MATCH (p:LBProject {project_id: $project_id})
-    RETURN p{.revision, .mode, .content_hash}
+    RETURN p{.revision, .mode, .content_hash, .context_map}
 ";
 
 // The temporary property acquires the project write lock before the revision is
@@ -84,7 +84,8 @@ pub(super) const DELETE_STALE_NODES: &str = "
 
 pub(super) const FINISH_PUBLICATION: &str = "
     MATCH (p:LBProject {project_id: $project_id})
-    SET p.revision = $revision, p.mode = $mode, p.content_hash = $content_hash
+    SET p.revision = $revision, p.mode = $mode, p.content_hash = $content_hash,
+        p.context_map = $context_map
     CREATE (:LBPublishRequest {
         project_id: $project_id, request_id: $request_id, expected_revision: $expected_revision,
         revision: $revision, content_hash: $content_hash

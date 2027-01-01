@@ -46,13 +46,15 @@ impl CanvasView {
 }
 
 pub enum ProjectFile {
-    Container(Container),
+    Container(Box<Container>),
     Sqlite(storage::SqliteProject),
 }
 
 impl ProjectFile {
     pub fn create(path: &Path, graph: &Graph, view: CanvasView) -> Result<Self> {
-        Ok(Self::Container(Container::create(path, graph, view)?))
+        Ok(Self::Container(Box::new(Container::create(
+            path, graph, view,
+        )?)))
     }
 
     pub fn open(path: &Path) -> Result<(Self, Graph, CanvasView)> {
@@ -61,7 +63,7 @@ impl ProjectFile {
             .context("プロジェクトのファイルが見つかりません")?;
         if has_extension(&path, "lbproj") {
             let (container, graph, view) = Container::open(path)?;
-            Ok((Self::Container(container), graph, view))
+            Ok((Self::Container(Box::new(container)), graph, view))
         } else if has_extension(&path, "sqlite") {
             let (project, graph, view) = storage::SqliteProject::open(&path)?;
             Ok((Self::Sqlite(project), graph, view))

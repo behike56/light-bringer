@@ -14,11 +14,11 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
+    exchange::{CONTEXT_MAP_VERSION, snapshot_version},
     graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
     project::CanvasView,
 };
 
-const SCHEMA_VERSION: u32 = 2;
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"LBGR");
 
 const SCHEMA_V1: &str = "
@@ -143,8 +143,16 @@ impl SqliteProject {
     pub fn save(&self, graph: &Graph, view: CanvasView) -> Result<()> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if check_version(&transaction)? == 1 {
+        let version = check_version(&transaction)?;
+        if version == 1 {
             migrate_to_v2(&transaction)?;
+        }
+        let target = version.max(snapshot_version(graph));
+        if version < CONTEXT_MAP_VERSION && target == CONTEXT_MAP_VERSION {
+            migrate_to_v3(&transaction)?;
+        }
+        if target == CONTEXT_MAP_VERSION {
+            write_context_map(&transaction, graph)?;
         }
         // Foreign-key cascades remove the old edges and positions in the same transaction.
         transaction.execute("DELETE FROM nodes", [])?;
@@ -248,8 +256,14 @@ pub fn read_snapshot(path: &Path) -> Result<(u32, Graph, CanvasView)> {
         check == "ok",
         "SQLite の整合性検査に失敗しました（{check}）"
     );
-    let tables = ["nodes", "edges", "node_positions", "project_settings"];
-    for table in &tables[..if version == 1 { 3 } else { 4 }] {
+    let tables = [
+        "nodes",
+        "edges",
+        "node_positions",
+        "project_settings",
+        "context_map",
+    ];
+    for table in &tables[..version as usize + 2] {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_list
                            WHERE schema = 'main' AND name = ?1 AND type = 'table' AND strict = 1)",
@@ -270,6 +284,10 @@ fn initialize(mut connection: Connection, graph: &Graph, view: CanvasView) -> Re
     transaction.execute_batch(SCHEMA_V1)?;
     transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
     migrate_to_v2(&transaction)?;
+    if snapshot_version(graph) == CONTEXT_MAP_VERSION {
+        migrate_to_v3(&transaction)?;
+        write_context_map(&transaction, graph)?;
+    }
     insert_graph(&transaction, graph)?;
     write_canvas_view(&transaction, view)?;
     transaction.commit()?;
@@ -324,7 +342,27 @@ fn write_canvas_view(transaction: &Transaction<'_>, view: CanvasView) -> Result<
 
 fn migrate_to_v2(transaction: &Transaction<'_>) -> Result<()> {
     transaction.execute_batch(MIGRATE_TO_V2)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.pragma_update(None, "user_version", 2)?;
+    Ok(())
+}
+
+fn migrate_to_v3(transaction: &Transaction<'_>) -> Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE main.context_map (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             records TEXT NOT NULL
+         ) STRICT;",
+    )?;
+    transaction.pragma_update(None, "user_version", CONTEXT_MAP_VERSION)?;
+    Ok(())
+}
+
+fn write_context_map(transaction: &Transaction<'_>, graph: &Graph) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO main.context_map (id, records) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET records = excluded.records",
+        [serde_json::to_string(&graph.context_map().records())?],
+    )?;
     Ok(())
 }
 
@@ -383,7 +421,21 @@ fn read_graph(connection: &Connection, version: u32) -> Result<Graph> {
             })
         },
     )?;
-    Graph::from_records(mode, nodes, edges, positions).context("保存済みグラフの検証に失敗しました")
+    let graph = Graph::from_records(mode, nodes, edges, positions)
+        .context("保存済みグラフの検証に失敗しました")?;
+    if version < CONTEXT_MAP_VERSION {
+        return Ok(graph);
+    }
+    let data: String = connection
+        .query_row(
+            "SELECT records FROM main.context_map WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .context("SQLite のコンテキストマップを読み込めません")?;
+    graph
+        .with_context_map(serde_json::from_str(&data)?)
+        .context("保存済みコンテキストマップの検証に失敗しました")
 }
 
 fn check_version(connection: &Connection) -> Result<u32> {
@@ -394,7 +446,7 @@ fn check_version(connection: &Connection) -> Result<u32> {
         "Light Bringer のプロジェクトファイルを選んでください"
     );
     ensure!(
-        version == 1 || version == i64::from(SCHEMA_VERSION),
+        (1..=i64::from(CONTEXT_MAP_VERSION)).contains(&version),
         "未対応のプロジェクトバージョンです（{version}）"
     );
     Ok(version as u32)

@@ -103,6 +103,7 @@ impl Editor {
         self.busy = true;
         self.error = None;
         self.viewport.cancel_drag();
+        self.context_connection = None;
         let confirmation = (command.leaves_project() && self.has_changes(cx)).then(|| {
             window.prompt(
                 PromptLevel::Warning,
@@ -141,10 +142,12 @@ impl Editor {
                                 editor.project = None;
                                 editor.graph = Graph::default();
                                 editor.form = None;
+                                editor.context_sidebar = false;
                                 editor.multi_selection.clear();
                                 editor.viewport = Default::default();
                                 editor.alignment_change = None;
                                 editor.saved_positions.clear();
+                                editor.saved_context_positions.clear();
                                 editor.saved_canvas_view = CanvasView::default();
                                 editor.positions_dirty = false;
                                 editor.content_dirty = false;
@@ -166,11 +169,15 @@ impl Editor {
                             }
                             Ok(Outcome::Opened(project, mut graph, view)) => {
                                 editor.saved_positions.clone_from(graph.positions());
+                                editor
+                                    .saved_context_positions
+                                    .clone_from(&graph.context_map().positions);
                                 graph.place_unpositioned();
                                 editor.graph = graph;
                                 editor.refresh_positions_dirty();
                                 editor.content_dirty = false;
                                 editor.form = None;
+                                editor.context_sidebar = false;
                                 editor.multi_selection.clear();
                                 editor.alignment_change = None;
                                 editor.viewport.restore(view);
@@ -541,6 +548,365 @@ mod tests {
             assert_eq!(state.viewport.view(), saved_view);
             assert!(!state.can_save(cx));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn edits_contexts_memberships_and_relations_with_the_ddd_sidebar(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::graph::{ContextPattern, ContextSize, DomainKind, ProjectMode};
+        use gpui_kit::SharedString;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context-map.lbproj");
+        let (mut graph, order, line) = crate::project_tests::sample().unwrap();
+        graph.set_mode(ProjectMode::Ddd);
+        ProjectFile::create(&path, &graph, CanvasView::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        let timeout = Duration::from_secs(4);
+        click(cx, window, "welcome-open");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.wait_for(window, timeout, |_, cx| {
+            editor.read(cx).project.is_some() && !editor.read(cx).busy
+        })
+        .await;
+
+        click(cx, window, "context-sidebar");
+        let mut contexts = Vec::new();
+        for name in ["受注", "在庫"] {
+            click(cx, window, "add-context");
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| window.input(name, cx))
+                    .unwrap()
+            });
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        window.within("context-domain").click("input", cx);
+                        window.click(DomainKind::Core.label(), cx);
+                    })
+                    .unwrap()
+            });
+            cx.wait_for(window, timeout, |window, _| {
+                window.find("context-domain").expanded() == Some(false)
+            })
+            .await;
+            click(cx, window, "apply");
+            contexts.push(cx.update(|cx| {
+                editor
+                    .read(cx)
+                    .graph
+                    .context_map()
+                    .contexts
+                    .values()
+                    .find(|context| context.name == name)
+                    .unwrap()
+                    .id
+            }));
+        }
+
+        click(cx, window, "flow-sidebar");
+        for (card, context) in [(order, contexts[0]), (line, contexts[1])] {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        window.click(SharedString::from(format!("node-{card}")), cx);
+                        window.within("context-membership").click("input", cx);
+                        window.click(SharedString::from(context.to_string()), cx);
+                    })
+                    .unwrap()
+            });
+            cx.wait_for(window, timeout, |window, _| {
+                window.find("context-membership").expanded() == Some(false)
+            })
+            .await;
+            click(cx, window, "apply");
+        }
+
+        click(cx, window, "context-sidebar");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.click(SharedString::from(format!("context-{}", contexts[0])), cx);
+                })
+                .unwrap()
+        });
+        click(cx, window, "add-context-relation");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.within("context-pattern").click("input", cx);
+                    window.click(ContextPattern::CustomerSupplier.label(), cx);
+                })
+                .unwrap()
+        });
+        cx.wait_for(window, timeout, |window, _| {
+            window.find("context-pattern").expanded() == Some(false)
+        })
+        .await;
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.within("終点（下流）").click("input", cx);
+                    window.click(SharedString::from(contexts[1].to_string()), cx);
+                })
+                .unwrap()
+        });
+        cx.wait_for(window, timeout, |window, _| {
+            window.find("終点（下流）").expanded() == Some(false)
+        })
+        .await;
+        click(cx, window, "apply");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let origin = window.find("graph-canvas").bounds().origin;
+                    let position = graph.positions()[&order];
+                    let body = origin + point(px(position.x as f32), px(position.y as f32 + 48.));
+                    window.drag(body, body + point(px(24.), px(18.)), cx);
+                    let moved = editor.read(cx).graph.positions()[&order];
+                    assert!(moved.x > position.x && moved.y > position.y);
+                    assert_eq!(
+                        editor.read(cx).graph.positions()[&line],
+                        graph.positions()[&line]
+                    );
+
+                    let handle = origin + point(px(moved.x as f32 + 90.), px(moved.y as f32 + 51.));
+                    window.drag(handle, handle + point(px(80.), px(70.)), cx);
+                    assert_eq!(
+                        editor.read(cx).graph.context_map().positions[&contexts[0]].size,
+                        Some(ContextSize {
+                            width: 272.0,
+                            height: 209.0
+                        })
+                    );
+                    let enlarged_handle = handle + point(px(80.), px(70.));
+                    window.drag(
+                        enlarged_handle,
+                        enlarged_handle - point(px(120.), px(110.)),
+                        cx,
+                    );
+                    let state = editor.read(cx);
+                    assert_eq!(
+                        state.graph.context_map().positions[&contexts[0]].size,
+                        Some(ContextSize {
+                            width: 192.0,
+                            height: 139.0
+                        })
+                    );
+                    assert_eq!(state.graph.positions()[&order], moved);
+                    assert_eq!(state.graph.positions()[&line], graph.positions()[&line]);
+                })
+                .unwrap();
+        });
+        click(cx, window, "保存");
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        let graph = crate::project::read_container_snapshot(&path).unwrap().1;
+        let map = graph.context_map();
+        assert_eq!(map.memberships[&order], contexts[0]);
+        assert_eq!(map.memberships[&line], contexts[1]);
+        assert_eq!(map.contexts[&contexts[0]].domain, Some(DomainKind::Core));
+        let relation = map.relations.values().next().unwrap();
+        assert_eq!(
+            (relation.source_id, relation.target_id),
+            (contexts[0], contexts[1])
+        );
+        assert_eq!(relation.pattern, ContextPattern::CustomerSupplier);
+        assert_eq!(relation.label, ContextPattern::CustomerSupplier.label());
+    }
+
+    #[gpui_kit::test]
+    async fn connects_two_contexts_from_the_canvas_and_saves_the_arrow(cx: &mut TestAppContext) {
+        use crate::graph::{BoundedContext, ContextPattern, ContextPosition, ProjectMode};
+        use crate::ui::Selection;
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context-arrow.lbproj");
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let mut graph = Graph::new(ProjectMode::Ddd);
+        for (id, name, x) in [(source, "受注", 24.0), (target, "配送", 256.0)] {
+            graph
+                .put_context(BoundedContext {
+                    id,
+                    name: name.into(),
+                    domain: None,
+                    description: None,
+                    source_reference: None,
+                })
+                .unwrap();
+            graph
+                .put_context_position(ContextPosition {
+                    context_id: id,
+                    x,
+                    y: 104.0,
+                    size: None,
+                })
+                .unwrap();
+        }
+        ProjectFile::create(&path, &graph, CanvasView::default()).unwrap();
+
+        let (window, editor) = open_test_editor(cx);
+        let timeout = Duration::from_secs(4);
+        click(cx, window, "welcome-open");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.wait_for(window, timeout, |_, cx| {
+            editor.read(cx).project.is_some() && !editor.read(cx).busy
+        })
+        .await;
+
+        let canvas_click = |cx: &mut TestAppContext, x, y| {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        window.click_at("graph-canvas", point(px(x), px(y)), cx);
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+        };
+
+        click(cx, window, "connect-contexts");
+        canvas_click(cx, 80., 145.);
+        canvas_click(cx, 80., 145.);
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(state.error.as_deref().unwrap().contains("別のコンテキスト"));
+            assert!(state.graph.context_map().relations.is_empty());
+            window
+                .update(cx, |_, window, cx| window.press("escape", cx))
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(state.context_connection.is_none());
+            assert!(state.selection() == Some(Selection::Context(source)));
+        });
+
+        click(cx, window, "connect-contexts");
+        canvas_click(cx, 310., 145.);
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(state.context_connection.is_none());
+            assert!(matches!(
+                state.selection(),
+                Some(Selection::ContextRelation(_))
+            ));
+            assert!(state.graph.context_map().relations.is_empty());
+        });
+        click(cx, window, "apply");
+        let relation_id = cx.update(|cx| {
+            let state = editor.read(cx);
+            let relation = state.graph.context_map().relations.values().next().unwrap();
+            assert_eq!((relation.source_id, relation.target_id), (source, target));
+            assert_eq!(relation.pattern, ContextPattern::Unspecified);
+            relation.id
+        });
+
+        canvas_click(cx, 310., 145.);
+        canvas_click(cx, 242., 113.);
+        cx.update(|cx| {
+            assert!(editor.read(cx).selection() == Some(Selection::ContextRelation(relation_id)));
+        });
+        click(cx, window, "保存");
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        let saved = crate::project::read_container_snapshot(&path).unwrap().1;
+        let relation = &saved.context_map().relations[&relation_id];
+        assert_eq!((relation.source_id, relation.target_id), (source, target));
+    }
+
+    #[gpui_kit::test]
+    async fn resizes_and_moves_an_empty_context_and_saves_its_bounds(cx: &mut TestAppContext) {
+        use crate::graph::{BoundedContext, ContextPosition, ContextSize, ProjectMode};
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("movable-context.lbproj");
+        let context_id = Uuid::new_v4();
+        let mut graph = Graph::new(ProjectMode::Ddd);
+        graph
+            .put_context(BoundedContext {
+                id: context_id,
+                name: "配送".into(),
+                domain: None,
+                description: None,
+                source_reference: None,
+            })
+            .unwrap();
+        let view = CanvasView {
+            pan_x: 28.0,
+            pan_y: 14.0,
+            zoom: 1.25,
+        };
+        ProjectFile::create(&path, &graph, view).unwrap();
+
+        let (window, editor) = open_test_editor(cx);
+        let timeout = Duration::from_secs(4);
+        click(cx, window, "welcome-open");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.wait_for(window, timeout, |_, cx| {
+            editor.read(cx).project.is_some() && !editor.read(cx).busy
+        })
+        .await;
+        let moved = ContextPosition {
+            context_id,
+            x: 136.0,
+            y: 108.0,
+            size: None,
+        };
+        let resized_and_moved = ContextPosition {
+            context_id,
+            x: 156.0,
+            y: 130.0,
+            size: Some(ContextSize {
+                width: 274.0,
+                height: 128.0,
+            }),
+        };
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let origin = window.find("graph-canvas").bounds().origin;
+                    let at = |x, y| {
+                        origin
+                            + point(
+                                px((view.pan_x + x * view.zoom) as f32),
+                                px((view.pan_y + y * view.zoom) as f32),
+                            )
+                    };
+                    assert!(!editor.read(cx).can_save(cx));
+                    window.drag(at(100., 95.), at(220., 155.), cx);
+                    assert_eq!(
+                        editor.read(cx).graph.context_map().positions[&context_id],
+                        moved
+                    );
+
+                    window.drag(at(334., 180.), at(404., 230.), cx);
+                    window.drag(at(360., 208.), at(380., 230.), cx);
+
+                    let editor = editor.read(cx);
+                    assert!(editor.can_save(cx));
+                    assert_eq!(
+                        editor.graph.context_map().positions[&context_id],
+                        resized_and_moved
+                    );
+                    assert_eq!(editor.viewport.view(), view);
+                })
+                .unwrap()
+        });
+        click(cx, window, "保存");
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        cx.update(|cx| assert!(!editor.read(cx).can_save(cx)));
+        let saved = crate::project::read_container_snapshot(&path).unwrap().1;
+        assert_eq!(
+            saved.context_map().positions[&context_id],
+            resized_and_moved
+        );
     }
 
     #[gpui_kit::test]
