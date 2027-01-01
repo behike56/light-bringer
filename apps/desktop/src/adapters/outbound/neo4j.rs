@@ -1,57 +1,38 @@
-mod cli;
 mod client;
 mod cypher;
 
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
-
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
 
-use crate::{
-    exchange,
-    graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
-    project, storage,
+use crate::core::{
+    graph::{CardKind, DddRelation, Edge, Graph, Node, Position},
+    port::publication::{
+        Head, PathEdge, PathNode, Publication, PublicationStore, Receipt, SearchPath,
+    },
+    publication::{PublishDecision, decide_publication, graph_hash},
 };
 use client::{QueryClient, Reply, Transaction};
-
-pub use cli::run_cli;
 
 const SCHEMA_VERSION: u32 = 1;
 const BATCH_SIZE: usize = 1_000;
 const READ_ATTEMPTS: usize = 3;
 
-struct Neo4j {
+pub struct Neo4j {
     client: QueryClient,
     project_id: Uuid,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-struct Head {
-    revision: i64,
-    mode: ProjectMode,
-    content_hash: String,
-    #[serde(skip_serializing)]
-    context_map: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
-struct Receipt {
-    expected_revision: i64,
-    revision: i64,
-    content_hash: String,
-}
-
-#[derive(Debug, Serialize)]
-struct Publication {
+#[derive(Deserialize, PartialEq)]
+struct StoredHead {
     #[serde(flatten)]
-    receipt: Receipt,
-    replayed: bool,
+    metadata: Head,
+    context_map: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,30 +43,43 @@ struct StoredNode {
     y: Option<f64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PathNode {
-    id: Uuid,
-    name: String,
-    source_reference: Option<String>,
-    event_storming_kind: CardKind,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PathEdge {
-    id: Uuid,
-    label: String,
-    source_reference: Option<String>,
-    event_storming_relation: DddRelation,
-}
-
-#[derive(Debug, Serialize)]
-struct SearchPath {
-    nodes: Vec<PathNode>,
-    edges: Vec<PathEdge>,
-}
-
 impl Neo4j {
-    fn init(&self) -> Result<()> {
+    pub fn connect(url: Url, project_id: Uuid, role: &str) -> Result<Self> {
+        Ok(Self {
+            client: QueryClient::connect(url, role)?,
+            project_id,
+        })
+    }
+
+    fn scope(&self) -> Value {
+        json!({ "project_id": self.project_id })
+    }
+
+    fn request_scope(&self, request_id: Uuid) -> Value {
+        json!({ "project_id": self.project_id, "request_id": request_id })
+    }
+
+    fn stable_read<T>(
+        &self,
+        read: impl Fn(&Transaction<'_>) -> Result<T>,
+    ) -> Result<(StoredHead, T)> {
+        for _ in 0..READ_ATTEMPTS {
+            // One server transaction pins both revision reads and the data queries to the same member.
+            let (tx, reply) = self.client.begin(cypher::HEAD, self.scope())?;
+            let (before,): (Option<StoredHead>,) = reply.one()?;
+            let before = before.context("このプロジェクトには公開済みのリビジョンがありません")?;
+            let result = read(&tx)?;
+            let (after,): (Option<StoredHead>,) = tx.query(cypher::HEAD, self.scope())?.one()?;
+            if after.as_ref() == Some(&before) {
+                return Ok((before, result));
+            }
+        }
+        bail!("取得中に公開リビジョンが繰り返し更新されました。再試行してください")
+    }
+}
+
+impl PublicationStore for Neo4j {
+    fn init(&self) -> Result<u32> {
         let (version,): (Option<u32>,) = self.client.query(cypher::SCHEMA, json!({}))?.one()?;
         if let Some(version) = version {
             check_schema_version(version)?;
@@ -99,7 +93,8 @@ impl Neo4j {
             .client
             .query(cypher::INSTALL_SCHEMA, json!({ "version": SCHEMA_VERSION }))?
             .one()?;
-        check_schema_version(version)
+        check_schema_version(version)?;
+        Ok(version)
     }
 
     fn require_schema(&self) -> Result<()> {
@@ -107,13 +102,10 @@ impl Neo4j {
         check_schema_version(version.context("先に neo4j init で公開スキーマを作成してください")?)
     }
 
-    fn scope(&self) -> Value {
-        json!({ "project_id": self.project_id })
-    }
-
     fn head(&self) -> Result<Option<Head>> {
-        let (head,): (Option<Head>,) = self.client.query(cypher::HEAD, self.scope())?.one()?;
-        Ok(head)
+        let (head,): (Option<StoredHead>,) =
+            self.client.query(cypher::HEAD, self.scope())?.one()?;
+        Ok(head.map(|stored| stored.metadata))
     }
 
     fn receipt(&self, request_id: Uuid) -> Result<Option<Receipt>> {
@@ -121,10 +113,6 @@ impl Neo4j {
             self.client
                 .query(cypher::REQUEST, self.request_scope(request_id))?,
         )
-    }
-
-    fn request_scope(&self, request_id: Uuid) -> Value {
-        json!({ "project_id": self.project_id, "request_id": request_id })
     }
 
     fn publish(
@@ -176,26 +164,22 @@ impl Neo4j {
         let (tx, reply) = self.client.begin(cypher::LOCK_PROJECT, self.scope())?;
         let (current,): (i64,) = reply.one()?;
 
-        if let Some(receipt) =
-            lookup_receipt(tx.query(cypher::REQUEST, self.request_scope(request_id))?)?
-        {
-            ensure!(
-                receipt.expected_revision == expected_revision
-                    && receipt.content_hash == content_hash,
-                "公開要求 ID {request_id} は異なる期待リビジョンまたは内容で使用済みです"
-            );
-            return Ok(Publication {
-                receipt,
-                replayed: true,
-            });
-        }
-        ensure!(
-            current == expected_revision,
-            "公開リビジョンが競合しました（期待値 {expected_revision}、現在値 {current}）"
-        );
-        let revision = current
-            .checked_add(1)
-            .context("公開リビジョンが上限に達しました")?;
+        let previous = lookup_receipt(tx.query(cypher::REQUEST, self.request_scope(request_id))?)?;
+        let revision = match decide_publication(
+            current,
+            previous,
+            expected_revision,
+            &content_hash,
+            request_id,
+        )? {
+            PublishDecision::Write(revision) => revision,
+            PublishDecision::Replay(receipt) => {
+                return Ok(Publication {
+                    receipt,
+                    replayed: true,
+                });
+            }
+        };
 
         let (invalid_edges,): (u64,) = tx.query(cypher::CHECK_EDGE_SCOPE, self.scope())?.one()?;
         ensure!(
@@ -292,17 +276,18 @@ impl Neo4j {
                 serde_json::from_value::<Edge>(edge).context("Neo4j の関係を読み戻せません")
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut graph = Graph::from_records(head.mode, node_records, edge_records, positions)?;
+        let mut graph =
+            Graph::from_records(head.metadata.mode, node_records, edge_records, positions)?;
         if let Some(data) = &head.context_map {
             graph = graph
                 .with_context_map(serde_json::from_str(data)?)
                 .context("Neo4j のコンテキストマップを読み戻せません")?;
         }
         ensure!(
-            graph_hash(&graph)? == head.content_hash,
+            graph_hash(&graph)? == head.metadata.content_hash,
             "Neo4j の内容が公開時のハッシュと一致しません"
         );
-        Ok((head, graph))
+        Ok((head.metadata, graph))
     }
 
     fn search(&self, command_id: Uuid, depth: u8, limit: u16) -> Result<(Head, Vec<SearchPath>)> {
@@ -329,22 +314,7 @@ impl Neo4j {
             .into_iter()
             .map(|(nodes, edges)| SearchPath { nodes, edges })
             .collect();
-        Ok((head, paths))
-    }
-
-    fn stable_read<T>(&self, read: impl Fn(&Transaction<'_>) -> Result<T>) -> Result<(Head, T)> {
-        for _ in 0..READ_ATTEMPTS {
-            // One server transaction pins both revision reads and the data queries to the same member.
-            let (tx, reply) = self.client.begin(cypher::HEAD, self.scope())?;
-            let (before,): (Option<Head>,) = reply.one()?;
-            let before = before.context("このプロジェクトには公開済みのリビジョンがありません")?;
-            let result = read(&tx)?;
-            let (after,): (Option<Head>,) = tx.query(cypher::HEAD, self.scope())?.one()?;
-            if after.as_ref() == Some(&before) {
-                return Ok((before, result));
-            }
-        }
-        bail!("取得中に公開リビジョンが繰り返し更新されました。再試行してください")
+        Ok((head.metadata, paths))
     }
 }
 
@@ -359,35 +329,4 @@ fn check_schema_version(version: u32) -> Result<()> {
         "未対応の Neo4j スキーマバージョンです（{version}）"
     );
     Ok(())
-}
-
-fn read_source(path: &Path) -> Result<(u32, Graph)> {
-    if project::has_extension(path, "json") {
-        exchange::read_snapshot(path)
-    } else if project::has_extension(path, "sqlite") {
-        storage::read_snapshot(path).map(|(version, graph, _)| (version, graph))
-    } else if project::has_extension(path, "lbproj") {
-        project::read_container_snapshot(path)
-    } else {
-        bail!("入力には .json、.lbproj、.sqlite を指定してください");
-    }
-}
-
-fn graph_hash(graph: &Graph) -> Result<String> {
-    // Hash the normalized records in UUID order, independently of the exchange format version.
-    let business_graph = (
-        graph.mode(),
-        graph.nodes(),
-        graph.edges(),
-        graph.positions(),
-    );
-    let encoded = if graph.context_map().is_empty() {
-        serde_json::to_vec(&business_graph)?
-    } else {
-        serde_json::to_vec(&(business_graph, graph.context_map().records()))?
-    };
-    Ok(Sha256::digest(encoded)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }

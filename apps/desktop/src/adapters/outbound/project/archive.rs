@@ -14,7 +14,10 @@ use zip::{
     write::SimpleFileOptions,
 };
 
-use crate::{exchange, graph::Graph, storage};
+use crate::{
+    adapters::outbound::{exchange, storage},
+    core::graph::Graph,
+};
 
 use super::CanvasView;
 
@@ -236,8 +239,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        graph::ProjectMode,
-        project::ProjectFile,
+        adapters::outbound::project::ProjectFile,
+        core::graph::ProjectMode,
+        core::port::project::ProjectSession,
         project_tests::{legacy_fixture, sample},
     };
 

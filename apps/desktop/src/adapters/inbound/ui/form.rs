@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IndexPath, Sizable,
@@ -11,9 +11,11 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::graph::{
-    BoundedContext, CardKind, ContextPattern, ContextRelation, DddRelation, DomainKind, Edge,
-    Graph, Node, ProjectMode, card_label,
+use crate::core::{
+    edit::EditFields as Fields,
+    graph::{
+        CardKind, ContextPattern, DddRelation, DomainKind, Graph, Node, ProjectMode, card_label,
+    },
 };
 
 use super::{Editor, Selection};
@@ -73,20 +75,6 @@ impl<T: Clone + PartialEq + 'static> SelectItem for Choice<T> {
     }
 }
 
-#[derive(Default, PartialEq)]
-struct Fields {
-    name: String,
-    kind: Option<String>,
-    card_kind: Option<CardKind>,
-    description: Option<String>,
-    reference: Option<String>,
-    membership: Option<Uuid>,
-    domain: Option<DomainKind>,
-    pattern: ContextPattern,
-    ends: [Option<Uuid>; 2],
-    relation: Option<DddRelation>,
-}
-
 impl Form {
     pub fn new(
         selection: Selection,
@@ -95,58 +83,7 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Self {
-        let original = match selection {
-            Selection::Node(id) => graph.nodes().get(&id).map(|node| Fields {
-                name: node.name.clone(),
-                kind: node.kind.clone().filter(|text| !text.is_empty()),
-                card_kind: node.event_storming_kind,
-                membership: graph.context_map().memberships.get(&id).copied(),
-                description: node.description.clone().filter(|text| !text.is_empty()),
-                reference: node
-                    .source_reference
-                    .clone()
-                    .filter(|text| !text.is_empty()),
-                ..Fields::default()
-            }),
-            Selection::Edge(id) => graph.edges().get(&id).map(|edge| Fields {
-                name: edge.label.clone(),
-                description: edge.note.clone().filter(|text| !text.is_empty()),
-                reference: edge
-                    .source_reference
-                    .clone()
-                    .filter(|text| !text.is_empty()),
-                ends: [Some(edge.source_id), Some(edge.target_id)],
-                relation: edge.event_storming_relation,
-                ..Fields::default()
-            }),
-            Selection::Context(id) => graph.context_map().contexts.get(&id).map(|context| Fields {
-                name: context.name.clone(),
-                domain: context.domain,
-                description: context.description.clone().filter(|text| !text.is_empty()),
-                reference: context
-                    .source_reference
-                    .clone()
-                    .filter(|text| !text.is_empty()),
-                ..Fields::default()
-            }),
-            Selection::ContextRelation(id) => {
-                graph
-                    .context_map()
-                    .relations
-                    .get(&id)
-                    .map(|relation| Fields {
-                        name: relation.label.clone(),
-                        pattern: relation.pattern,
-                        description: relation.note.clone().filter(|text| !text.is_empty()),
-                        reference: relation
-                            .source_reference
-                            .clone()
-                            .filter(|text| !text.is_empty()),
-                        ends: [Some(relation.source_id), Some(relation.target_id)],
-                        ..Fields::default()
-                    })
-            }
-        };
+        let original = Fields::from_graph(selection, graph);
         let empty = Fields::default();
         let values = original.as_ref().unwrap_or(&empty);
         let name = cx.new(|cx| {
@@ -383,57 +320,11 @@ impl Form {
     }
 
     pub fn apply(&mut self, graph: &mut Graph, window: &mut Window, cx: &mut App) -> Result<()> {
-        let mut fields = self.fields(cx);
-        fields.name = fields.name.trim().to_owned();
-        match self.selection {
-            Selection::Node(id) => {
-                if graph.mode() == ProjectMode::Ddd && !self.exists() {
-                    fields.card_kind.context("カード種別を選んでください")?;
-                }
-                graph.put_node(Node {
-                    id,
-                    name: fields.name.clone(),
-                    kind: fields.kind.clone(),
-                    description: fields.description.clone(),
-                    source_reference: fields.reference.clone(),
-                    event_storming_kind: fields.card_kind,
-                })?;
-                graph.set_context_membership(id, fields.membership)?;
-                graph.place_unpositioned();
-            }
-            Selection::Edge(id) => {
-                graph.put_edge(Edge {
-                    id,
-                    source_id: fields.ends[0].context("始点ノードを選んでください")?,
-                    target_id: fields.ends[1].context("終点ノードを選んでください")?,
-                    label: fields.name.clone(),
-                    note: fields.description.clone(),
-                    source_reference: fields.reference.clone(),
-                    event_storming_relation: fields.relation,
-                })?;
-            }
-            Selection::Context(id) => graph.put_context(BoundedContext {
-                id,
-                name: fields.name.clone(),
-                domain: fields.domain,
-                description: fields.description.clone(),
-                source_reference: fields.reference.clone(),
-            })?,
-            Selection::ContextRelation(id) => {
-                if fields.name.is_empty() {
-                    fields.name = fields.pattern.label().to_owned();
-                }
-                graph.put_context_relation(ContextRelation {
-                    id,
-                    source_id: fields.ends[0].context("始点のコンテキストを選んでください")?,
-                    target_id: fields.ends[1].context("終点のコンテキストを選んでください")?,
-                    label: fields.name.clone(),
-                    pattern: fields.pattern,
-                    note: fields.description.clone(),
-                    source_reference: fields.reference.clone(),
-                })?;
-            }
-        }
+        let (next_graph, fields) =
+            self.fields(cx)
+                .apply(self.selection, std::mem::take(graph), !self.exists());
+        *graph = next_graph;
+        let fields = fields?;
         if self.name.read(cx).value().as_str() != fields.name {
             self.name.update(cx, |input, cx| {
                 input.set_value(fields.name.clone(), window, cx)

@@ -5,43 +5,30 @@ use std::{
     io::{self, Read, Seek},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::{graph::Graph, storage};
+use crate::core::{
+    canvas_view::CanvasView,
+    graph::Graph,
+    port::project::{OpenedProject, ProjectSession, ProjectStore, Session, has_extension},
+};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CanvasView {
-    pub pan_x: f64,
-    pub pan_y: f64,
-    pub zoom: f64,
-}
+use super::storage;
 
-impl Default for CanvasView {
-    fn default() -> Self {
-        Self {
-            pan_x: 0.0,
-            pan_y: 0.0,
-            zoom: 1.0,
-        }
+pub struct LocalProjects;
+
+impl ProjectStore for LocalProjects {
+    fn create(&self, path: &Path, graph: &Graph, view: CanvasView) -> Result<Session> {
+        Ok(Arc::new(ProjectFile::create(path, graph, view)?))
     }
-}
 
-impl CanvasView {
-    pub const MIN_ZOOM: f64 = 0.2;
-    pub const MAX_ZOOM: f64 = 3.0;
-
-    pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.pan_x.is_finite()
-                && self.pan_y.is_finite()
-                && (Self::MIN_ZOOM..=Self::MAX_ZOOM).contains(&self.zoom),
-            "ダイアグラムの表示位置またはズーム倍率が無効です"
-        );
-        Ok(())
+    fn open(&self, path: &Path) -> Result<OpenedProject> {
+        let (project, graph, view) = ProjectFile::open(path)?;
+        Ok((Arc::new(project), graph, view))
     }
 }
 
@@ -71,53 +58,50 @@ impl ProjectFile {
             bail!(".lbproj または .sqlite のプロジェクトを選んでください")
         }
     }
+}
 
-    pub fn path(&self) -> &Path {
+impl ProjectSession for ProjectFile {
+    fn path(&self) -> &Path {
         match self {
             Self::Container(project) => &project.path,
             Self::Sqlite(project) => project.path(),
         }
     }
 
-    pub fn matches_path(&self, path: &Path) -> bool {
+    fn matches_path(&self, path: &Path) -> bool {
         match self {
             Self::Container(project) => project.matches_path(path),
             Self::Sqlite(project) => project.matches_path(path),
         }
     }
 
-    pub fn reload(&self) -> Result<(Graph, CanvasView)> {
+    fn reload(&self) -> Result<(Graph, CanvasView)> {
         match self {
             Self::Container(project) => project.reload(),
             Self::Sqlite(project) => project.reload(),
         }
     }
 
-    pub fn needs_upgrade(&self) -> bool {
+    fn needs_upgrade(&self) -> bool {
         match self {
             Self::Container(project) => project.state().is_ok_and(|state| state.needs_upgrade),
             Self::Sqlite(project) => project.needs_upgrade(),
         }
     }
 
-    pub fn saved_graph(&self) -> Result<Graph> {
+    fn saved_graph(&self) -> Result<Graph> {
         match self {
             Self::Container(project) => Ok(project.state()?.saved_graph.clone()),
             Self::Sqlite(project) => project.read(),
         }
     }
 
-    pub fn save(&self, graph: &Graph, view: CanvasView) -> Result<()> {
+    fn save(&self, graph: &Graph, view: CanvasView) -> Result<()> {
         match self {
             Self::Container(project) => project.save(graph, view, File::sync_all),
             Self::Sqlite(project) => project.save(graph, view),
         }
     }
-}
-
-pub fn has_extension(path: &Path, extension: &str) -> bool {
-    path.extension()
-        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
 pub fn read_container_snapshot(path: &Path) -> Result<(u32, Graph)> {
@@ -447,7 +431,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::graph::Node;
+    use crate::core::graph::Node;
 
     #[test]
     fn save_can_retry_after_directory_sync_fails_following_replacement() -> Result<()> {

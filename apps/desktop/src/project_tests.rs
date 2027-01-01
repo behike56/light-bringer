@@ -7,10 +7,9 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 use crate::{
-    exchange,
-    graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
-    project::{CanvasView, ProjectFile},
-    storage::SqliteProject,
+    adapters::outbound::{exchange, project::ProjectFile, storage::SqliteProject},
+    core::graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
+    core::{canvas_view::CanvasView, port::project::ProjectSession},
 };
 
 pub(crate) fn sample() -> Result<(Graph, Uuid, Uuid)> {
@@ -116,7 +115,7 @@ fn locks_aliases_until_the_editing_session_ends() -> Result<()> {
 }
 
 pub(crate) fn legacy_fixture(path: &Path, graph: &Graph) -> Result<Vec<u8>> {
-    crate::storage::write_snapshot(path, graph, CanvasView::default())?;
+    crate::adapters::outbound::storage::write_snapshot(path, graph, CanvasView::default())?;
     Connection::open(path)?.execute_batch(
         "ALTER TABLE nodes DROP COLUMN event_storming_kind;
          ALTER TABLE edges DROP COLUMN event_storming_relation;
@@ -161,13 +160,13 @@ fn legacy_sqlite_migration_is_deferred_and_rolls_back_alongside_data() -> Result
     assert!(project.save(&edited, updated_view).is_err());
     assert_eq!(fs::read(&db)?, before);
     assert_eq!(
-        crate::storage::read_snapshot(&db)?,
+        crate::adapters::outbound::storage::read_snapshot(&db)?,
         (1, graph, CanvasView::default())
     );
     connection.execute_batch("DROP TRIGGER fail_save")?;
     project.save(&edited, updated_view)?;
     assert_eq!(
-        crate::storage::read_snapshot(&db)?,
+        crate::adapters::outbound::storage::read_snapshot(&db)?,
         (2, edited, updated_view)
     );
     Ok(())
@@ -613,7 +612,7 @@ fn failed_temporary_file_creation_and_atomic_replacement_keep_previous_version()
 
 #[test]
 fn context_mapping_round_trips_and_context_deletion_preserves_the_business_graph() -> Result<()> {
-    use crate::graph::{
+    use crate::core::graph::{
         BoundedContext, ContextPattern, ContextPosition, ContextRelation, ContextSize, DomainKind,
     };
 
@@ -678,7 +677,7 @@ fn context_mapping_round_trips_and_context_deletion_preserves_the_business_graph
     assert_eq!(graph.positions()[&line], business_graph.positions()[&line]);
 
     storage.save(&graph, CanvasView::default())?;
-    assert_eq!(crate::storage::read_snapshot(&db)?.0, 3);
+    assert_eq!(crate::adapters::outbound::storage::read_snapshot(&db)?.0, 3);
     assert_eq!(storage.reload()?.0, graph);
 
     let project = ProjectFile::create(&container, &graph, CanvasView::default())?;

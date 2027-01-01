@@ -21,15 +21,14 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::{
-    graph::{
+    core::graph::{
         CardKind, ContextPosition, ContextSize, Edge, Graph, Position, ProjectMode, card_label,
     },
-    project::CanvasView,
+    core::{alignment::MOVE_THRESHOLD, canvas_view::CanvasView},
 };
 
 use super::{
     Editor, Selection,
-    alignment::MOVE_THRESHOLD,
     display_settings::{CanvasBackground, DisplaySettings},
 };
 
@@ -1446,7 +1445,8 @@ fn coord(p: Point<Pixels>) -> Coord {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::choose_editor_menu_item;
+    use super::super::choose_editor_menu_item;
+    use crate::core::port::project::ProjectSession;
 
     use super::{
         CARD_HEIGHT, CanvasView, NODE_HEIGHT, NODE_WIDTH, ProjectMode, Transform, node_boundary,
@@ -1502,7 +1502,7 @@ mod tests {
         };
 
         use super::{CanvasBackground, DisplaySettings, Editor, Scene};
-        use crate::{graph::Graph, project::ProjectFile};
+        use crate::{adapters::outbound::project::ProjectFile, core::graph::Graph};
 
         let directory = tempfile::tempdir().unwrap();
         let settings_path = directory.path().join("settings/display-settings.json");
@@ -1523,7 +1523,7 @@ mod tests {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.new(|cx| Editor::new(focus, Some(settings_path.clone()), cx))
+                cx.new(|cx| Editor::new_for_test(focus, Some(settings_path.clone()), cx))
             })
             .unwrap()
         });
@@ -1603,7 +1603,7 @@ mod tests {
                 Scene::new(state, state.viewport.bounds.get()).background,
                 CanvasBackground::Plain
             );
-            let restarted = Editor::new(cx.focus_handle(), Some(settings_path), cx);
+            let restarted = Editor::new_for_test(cx.focus_handle(), Some(settings_path), cx);
             assert_eq!(
                 restarted.display_settings.canvas_background,
                 CanvasBackground::Plain
@@ -1626,8 +1626,8 @@ mod tests {
 
         use super::{Editor, Scene, pixel};
         use crate::{
-            graph::{CardKind, Graph, Node, Position},
-            project::ProjectFile,
+            adapters::outbound::project::ProjectFile,
+            core::graph::{CardKind, Graph, Node, Position},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -1670,7 +1670,7 @@ mod tests {
             };
             gpui_kit::open_window(options, cx, |_, cx| {
                 let focus = cx.focus_handle();
-                cx.new(|cx| Editor::new(focus, None, cx))
+                cx.new(|cx| Editor::new_for_test(focus, None, cx))
             })
             .unwrap()
         });
@@ -1868,7 +1868,7 @@ mod tests {
         };
 
         use super::{Editor, Selection, pixel};
-        use crate::{graph::Graph, project::ProjectFile};
+        use crate::{adapters::outbound::project::ProjectFile, core::graph::Graph};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orders.lbproj");
@@ -1884,7 +1884,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |_, cx| {
-                let mut editor = Editor::new(cx.focus_handle(), None, cx);
+                let mut editor = Editor::new_for_test(cx.focus_handle(), None, cx);
                 editor.project = Some(project.clone());
                 cx.new(|_| editor)
             })
@@ -1982,7 +1982,7 @@ mod tests {
         };
 
         use super::{Editor, Scene, Selection, pixel};
-        use crate::graph::{CardKind, DddRelation};
+        use crate::core::graph::{CardKind, DddRelation};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orders.lbproj");
@@ -1997,7 +1997,7 @@ mod tests {
             };
             gpui_kit::open_window(options, cx, |_, cx| {
                 let focus = cx.focus_handle();
-                cx.new(|cx| Editor::new(focus, None, cx))
+                cx.new(|cx| Editor::new_for_test(focus, None, cx))
             })
             .unwrap()
         });

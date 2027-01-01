@@ -1,16 +1,10 @@
-mod exchange;
-mod graph;
-mod neo4j;
-mod project;
-mod storage;
-mod ui;
+mod adapters;
+mod application;
+mod bootstrap;
+mod core;
 
 fn main() -> std::process::ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some("neo4j".as_ref()) {
-        return neo4j::run_cli();
-    }
-    ui::run();
-    std::process::ExitCode::SUCCESS
+    bootstrap::run()
 }
 
 #[cfg(test)]

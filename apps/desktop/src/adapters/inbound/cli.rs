@@ -8,14 +8,20 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use url::Url;
 use uuid::Uuid;
 
-use super::{Neo4j, SCHEMA_VERSION, client::QueryClient, graph_hash, read_source};
-use crate::{exchange, graph::Graph};
+use crate::core::{
+    graph::Graph,
+    port::{
+        project::{SnapshotFiles, has_extension},
+        publication::PublicationStore,
+    },
+    publication::graph_hash,
+};
 
 #[derive(Parser)]
 #[command(
@@ -134,24 +140,14 @@ impl Target {
             .context("設定を作成しましたが、保存内容の永続化を確認できませんでした")?;
         Ok(())
     }
-
-    fn connect(&self, role: &str) -> Result<Neo4j> {
-        Ok(Neo4j {
-            client: QueryClient::connect(self.query_url()?, role)?,
-            project_id: self.project_id,
-        })
-    }
-
-    fn ready(&self, role: &str) -> Result<Neo4j> {
-        let db = self.connect(role)?;
-        db.require_schema()?;
-        Ok(db)
-    }
 }
 
-pub fn run_cli() -> ExitCode {
+pub fn run_cli<P: PublicationStore>(
+    snapshots: &dyn SnapshotFiles,
+    connect: impl Fn(Url, Uuid, &str) -> Result<P>,
+) -> ExitCode {
     let cli = Cli::parse_from(std::env::args_os().skip(1));
-    match execute(cli).and_then(|output| {
+    match execute(cli, snapshots, connect).and_then(|output| {
         let mut stdout = std::io::stdout().lock();
         serde_json::to_writer_pretty(&mut stdout, &output)?;
         writeln!(stdout)?;
@@ -165,7 +161,11 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
-fn execute(cli: Cli) -> Result<Value> {
+fn execute<P: PublicationStore>(
+    cli: Cli,
+    snapshots: &dyn SnapshotFiles,
+    connect: impl Fn(Url, Uuid, &str) -> Result<P>,
+) -> Result<Value> {
     let start = Instant::now();
     if let Command::Register { url, database } = cli.command {
         let target = Target {
@@ -178,18 +178,24 @@ fn execute(cli: Cli) -> Result<Value> {
     }
 
     let target = Target::read(&cli.target)?;
+    let connect = |role: &str| connect(target.query_url()?, target.project_id, role);
+    let ready = |role: &str| {
+        let store = connect(role)?;
+        store.require_schema()?;
+        Ok::<_, anyhow::Error>(store)
+    };
     let result = match cli.command {
         Command::Register { .. } => unreachable!(),
         Command::Init => {
-            target.connect("ADMIN")?.init()?;
-            json!({ "schema_version": SCHEMA_VERSION })
+            let version = connect("ADMIN")?.init()?;
+            json!({ "schema_version": version })
         }
         Command::Inspect { source } => {
-            let (version, graph) = read_source(&source)?;
+            let (version, graph) = snapshots.read_source(&source)?;
             describe(&source, version, &graph)?
         }
         Command::Status => {
-            let head = target.ready("READ")?.head()?;
+            let head = ready("READ")?.head()?;
             json!({ "revision": head.as_ref().map_or(0, |head| head.revision), "head": head })
         }
         Command::Publish {
@@ -197,7 +203,7 @@ fn execute(cli: Cli) -> Result<Value> {
             expected_revision,
             request_id,
         } => {
-            let (version, graph) = read_source(&source)?;
+            let (version, graph) = snapshots.read_source(&source)?;
             let input = describe(&source, version, &graph)?;
             eprintln!(
                 "{}",
@@ -206,30 +212,27 @@ fn execute(cli: Cli) -> Result<Value> {
                     "expected_revision": expected_revision, "request_id": request_id,
                 })
             );
-            let publication =
-                target
-                    .ready("PUBLISH")?
-                    .publish(&graph, expected_revision, request_id)?;
+            let publication = ready("PUBLISH")?.publish(&graph, expected_revision, request_id)?;
             json!({ "publication": publication, "request_id": request_id, "input": input })
         }
         Command::Receipt { request_id } => {
-            let receipt = target.ready("READ")?.receipt(request_id)?;
+            let receipt = ready("READ")?.receipt(request_id)?;
             json!({ "request_id": request_id, "receipt": receipt })
         }
         Command::Export { output } => {
             ensure!(
-                crate::project::has_extension(&output, "json"),
+                has_extension(&output, "json"),
                 "書き出し先の拡張子は .json を指定してください"
             );
-            let (head, graph) = target.ready("READ")?.snapshot()?;
+            let (head, graph) = ready("READ")?.snapshot()?;
             // The existing atomic export requires an explicit parent for a relative filename.
             let path = Path::new(".").join(&output);
-            exchange::write(&path, &graph)?;
+            snapshots.write_json(&path, &graph)?;
             json!({ "head": head, "output": output.display().to_string(), "counts": counts(&graph) })
         }
         Command::Verify { source } => {
-            let (version, expected) = read_source(&source)?;
-            let (head, graph) = target.ready("READ")?.snapshot()?;
+            let (version, expected) = snapshots.read_source(&source)?;
+            let (head, graph) = ready("READ")?.snapshot()?;
             ensure!(
                 graph == expected,
                 "元ファイルと Neo4j の公開内容が一致しません（公開リビジョン {}）",
@@ -242,7 +245,7 @@ fn execute(cli: Cli) -> Result<Value> {
             depth,
             limit,
         } => {
-            let (head, paths) = target.ready("READ")?.search(command_id, depth, limit)?;
+            let (head, paths) = ready("READ")?.search(command_id, depth, limit)?;
             json!({ "head": head, "command_id": command_id, "depth": depth, "paths": paths })
         }
     };
