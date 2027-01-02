@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use crate::core::{
     canvas_view::CanvasView,
     graph::Graph,
-    port::project::{OpenedProject, ProjectSession, ProjectStore, Session, has_extension},
+    port::project::{
+        OpenedProject, ProjectSession, ProjectStore, SaveProblem, Session, has_extension,
+    },
 };
 
 use super::storage;
@@ -168,12 +170,15 @@ impl Container {
                 return Err(error.error).context("新しいプロジェクトファイルを確定できません");
             }
         };
-        directory.sync_all().with_context(|| {
-            format!(
-                "{} を作成しましたが、保存内容の永続化を確認できませんでした",
-                path.display()
-            )
-        })?;
+        directory
+            .sync_all()
+            .with_context(|| {
+                format!(
+                    "{} を作成した後のフォルダ同期に失敗しました",
+                    path.display()
+                )
+            })
+            .context(SaveProblem::Unconfirmed)?;
 
         Ok(Self {
             path,
@@ -243,17 +248,14 @@ impl Container {
         let mut temporary = archive::prepare(parent, graph, view)?;
         let (replacement, _) = fingerprint(temporary.as_file_mut())?;
 
-        let verify = || -> Result<()> {
-            let mut file = open_regular(&self.path)?;
-            let (current, metadata) = fingerprint(&mut file)?;
-            ensure!(
-                current == state.baseline.fingerprint,
-                "ファイルの識別情報または内容が変わりました"
-            );
-            check_path(&self.path, &metadata)
-        };
-        verify()
-            .context("開いているプロジェクトの外部変更を検出しました。別名で保存してください")?;
+        let mut original = open_regular(&self.path).context(SaveProblem::OriginalUnverified)?;
+        let (current, metadata) =
+            fingerprint(&mut original).context(SaveProblem::OriginalUnverified)?;
+        ensure!(
+            current == state.baseline.fingerprint,
+            SaveProblem::ExternalChange
+        );
+        check_path(&self.path, &metadata).context(SaveProblem::OriginalUnverified)?;
 
         let file = temporary
             .persist(&self.path)
@@ -262,9 +264,9 @@ impl Container {
             _file: file,
             fingerprint: replacement,
         };
-        sync_directory(&directory).context(
-            "プロジェクトファイルを置き換えましたが、保存内容の永続化を確認できませんでした。保存を再試行してください",
-        )?;
+        sync_directory(&directory)
+            .context("プロジェクトファイルを置き換えた後のフォルダ同期に失敗しました")
+            .context(SaveProblem::Unconfirmed)?;
         state.saved_graph = graph.clone();
         state.needs_upgrade = false;
         Ok(())
@@ -454,7 +456,10 @@ mod tests {
                 Err(io::Error::other("simulated fsync failure"))
             })
             .unwrap_err();
-        assert!(format!("{error:#}").contains("永続化を確認できません"));
+        assert_eq!(
+            error.downcast_ref::<SaveProblem>(),
+            Some(&SaveProblem::Unconfirmed)
+        );
         assert_eq!(project.state()?.saved_graph, Graph::default());
         let (_, _, replaced_graph, _) = read_project(&path)?;
         assert_eq!(replaced_graph, graph);

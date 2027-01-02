@@ -1,18 +1,19 @@
-use anyhow::Result;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IndexPath, Sizable,
         button::Button,
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
+        scroll::ScrollableElement,
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     },
+    prelude::FluentBuilder,
     *,
 };
 use uuid::Uuid;
 
 use crate::core::{
-    edit::EditFields as Fields,
+    edit::{EditError, EditField, EditFields as Fields},
     graph::{
         CardKind, ContextPattern, DddRelation, DomainKind, Graph, Node, ProjectMode, card_label,
     },
@@ -34,6 +35,9 @@ pub(super) struct Form {
     relation: Option<DddRelation>,
     suggested_name: Option<&'static str>,
     original: Option<Fields>,
+    validation: Option<(EditField, String)>,
+    scroll: ScrollHandle,
+    validation_anchor: ScrollAnchor,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -109,7 +113,11 @@ impl Form {
                 .default_value(values.reference.clone().unwrap_or_default())
         });
         let mut subscriptions = vec![
-            cx.subscribe(&name, input_changed),
+            cx.subscribe(&name, |editor, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    clear_validation(editor, EditField::Name, cx);
+                }
+            }),
             cx.subscribe(&description, input_changed),
             cx.subscribe(&reference, input_changed),
         ];
@@ -140,7 +148,9 @@ impl Form {
                     cx,
                 )
             });
-            subscriptions.push(cx.subscribe(&select, |_, _, _: &SelectEvent<_>, cx| cx.notify()));
+            subscriptions.push(cx.subscribe(&select, |editor, _, _: &SelectEvent<_>, cx| {
+                clear_validation(editor, EditField::CardKind, cx);
+            }));
             select
         });
 
@@ -176,6 +186,7 @@ impl Form {
                         choices,
                         Some(values.membership),
                         true,
+                        Some(EditField::Membership),
                         &mut subscriptions,
                         window,
                         cx,
@@ -189,6 +200,7 @@ impl Form {
                 choices,
                 Some(values.domain),
                 false,
+                None,
                 &mut subscriptions,
                 window,
                 cx,
@@ -202,6 +214,7 @@ impl Form {
                 choices,
                 Some(values.pattern),
                 false,
+                None,
                 &mut subscriptions,
                 window,
                 cx,
@@ -226,9 +239,24 @@ impl Form {
         }
         .map(|choices| {
             let [source, target] = values.ends;
-            [source.or(initial_ends[0]), target.or(initial_ends[1])]
-                .map(|id| choice_select(choices.clone(), id, true, &mut subscriptions, window, cx))
+            [
+                (source.or(initial_ends[0]), EditField::Source),
+                (target.or(initial_ends[1]), EditField::Target),
+            ]
+            .map(|(id, field)| {
+                choice_select(
+                    choices.clone(),
+                    id,
+                    true,
+                    Some(field),
+                    &mut subscriptions,
+                    window,
+                    cx,
+                )
+            })
         });
+        let scroll = ScrollHandle::new();
+        let validation_anchor = ScrollAnchor::for_handle(scroll.clone());
         Self {
             selection,
             name,
@@ -243,6 +271,9 @@ impl Form {
             relation: values.relation,
             suggested_name: None,
             original,
+            validation: None,
+            scroll,
+            validation_anchor,
             _subscriptions: subscriptions,
         }
     }
@@ -319,7 +350,12 @@ impl Form {
         self.original.is_some()
     }
 
-    pub fn apply(&mut self, graph: &mut Graph, window: &mut Window, cx: &mut App) -> Result<()> {
+    pub fn apply(
+        &mut self,
+        graph: &mut Graph,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), EditError> {
         let (next_graph, fields) =
             self.fields(cx)
                 .apply(self.selection, std::mem::take(graph), !self.exists());
@@ -331,10 +367,89 @@ impl Form {
             });
         }
         self.original = Some(fields);
+        self.validation = None;
         Ok(())
     }
 
-    pub fn render(&self, graph: &Graph, disabled: bool, cx: &Context<Editor>) -> impl IntoElement {
+    pub fn show_validation(&mut self, error: &EditError, window: &mut Window, cx: &mut App) {
+        let focus = match error.field {
+            EditField::Name => Some(self.name.focus_handle(cx)),
+            EditField::CardKind => self
+                .card_kind
+                .as_ref()
+                .map(|select| select.focus_handle(cx)),
+            EditField::Membership => self
+                .membership
+                .as_ref()
+                .map(|select| select.focus_handle(cx)),
+            EditField::Source => self
+                .ends
+                .as_ref()
+                .map(|[source, _]| source.focus_handle(cx)),
+            EditField::Target => self
+                .ends
+                .as_ref()
+                .map(|[_, target]| target.focus_handle(cx)),
+        };
+        let message = if error.field == EditField::Name {
+            "名前を入力してください".to_owned()
+        } else {
+            error.to_string()
+        };
+        self.validation = Some((error.field, message));
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
+            // The anchor is positioned when the error field is next laid out.
+            let anchor = self.validation_anchor.clone();
+            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+        }
+    }
+
+    fn field_with_validation(
+        &self,
+        edit_field: EditField,
+        label: &'static str,
+        input: impl IntoElement,
+        cx: &App,
+    ) -> impl IntoElement {
+        field(label, input, cx).when_some(
+            self.validation
+                .as_ref()
+                .filter(|(current, _)| *current == edit_field),
+            |field, (_, message)| {
+                field
+                    .anchor_scroll(Some(self.validation_anchor.clone()))
+                    .child(
+                        div()
+                            .id("field-error")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(message.clone())
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(message.clone()),
+                    )
+            },
+        )
+    }
+
+    pub fn scroll_container(
+        &self,
+        graph: &Graph,
+        disabled: bool,
+        cx: &Context<Editor>,
+    ) -> impl IntoElement {
+        div()
+            .id("inspector-form")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(self.render(graph, disabled, cx))
+            .vertical_scrollbar(&self.scroll)
+    }
+
+    fn render(&self, graph: &Graph, disabled: bool, cx: &Context<Editor>) -> impl IntoElement {
         let context_relation = self.pattern.is_some();
         let ddd = graph.mode() == ProjectMode::Ddd;
         let name_label = match self.selection {
@@ -350,38 +465,44 @@ impl Form {
         };
         let mut form = div().flex().flex_col().gap_3();
         if let Some(kind) = &self.card_kind {
-            form = form.child(field(
-                "カード種別",
-                Select::new(kind)
-                    .id("card-kind")
-                    .w_full()
-                    .placeholder("種別を選択")
-                    .accessibility_label("カード種別")
-                    .disabled(disabled),
-                cx,
-            ));
+            form = form.child(
+                self.field_with_validation(
+                    EditField::CardKind,
+                    "カード種別",
+                    Select::new(kind)
+                        .id("card-kind")
+                        .w_full()
+                        .placeholder("種別を選択")
+                        .accessibility_label("カード種別")
+                        .disabled(disabled),
+                    cx,
+                ),
+            );
         } else if let Some(kind) = self.selected_card_kind(cx) {
             form = form.child(field("カード種別", Label::new(kind.label()).text_sm(), cx));
         }
-        form = form.child(field(
-            name_label,
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    Textarea::new(&self.name)
-                        .w_full()
-                        .disabled(disabled)
-                        .aria_label(name_label),
-                )
-                .children(self.selected_card_kind(cx).filter(|_| ddd).map(|kind| {
-                    Label::new(format!("例　{}", kind.name_example()))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                })),
-            cx,
-        ));
+        form = form.child(
+            self.field_with_validation(
+                EditField::Name,
+                name_label,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Textarea::new(&self.name)
+                            .w_full()
+                            .disabled(disabled)
+                            .aria_label(name_label),
+                    )
+                    .children(self.selected_card_kind(cx).filter(|_| ddd).map(|kind| {
+                        Label::new(format!("例　{}", kind.name_example()))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                    })),
+                cx,
+            ),
+        );
         if let Some(kind) = &self.kind
             && (!ddd || self.exists())
         {
@@ -400,16 +521,19 @@ impl Form {
             ));
         }
         if let Some(select) = &self.membership {
-            form = form.child(field(
-                "所属コンテキスト",
-                Select::new(select)
-                    .id("context-membership")
-                    .w_full()
-                    .search_placeholder("コンテキストを検索")
-                    .accessibility_label("所属コンテキスト")
-                    .disabled(disabled),
-                cx,
-            ));
+            form = form.child(
+                self.field_with_validation(
+                    EditField::Membership,
+                    "所属コンテキスト",
+                    Select::new(select)
+                        .id("context-membership")
+                        .w_full()
+                        .search_placeholder("コンテキストを検索")
+                        .accessibility_label("所属コンテキスト")
+                        .disabled(disabled),
+                    cx,
+                ),
+            );
         }
         if let Some(select) = &self.domain {
             form = form.child(field(
@@ -451,18 +575,24 @@ impl Form {
             } else {
                 "ノード"
             };
-            for (label, select) in labels.into_iter().zip([source, target]) {
-                form = form.child(field(
-                    label,
-                    Select::new(select)
-                        .id(label)
-                        .w_full()
-                        .placeholder(format!("{entity_name}を選択"))
-                        .search_placeholder(format!("{entity_name}を検索"))
-                        .accessibility_label(label)
-                        .disabled(disabled),
-                    cx,
-                ));
+            for (label, (select, edit_field)) in labels
+                .into_iter()
+                .zip([(source, EditField::Source), (target, EditField::Target)])
+            {
+                form = form.child(
+                    self.field_with_validation(
+                        edit_field,
+                        label,
+                        Select::new(select)
+                            .id(label)
+                            .w_full()
+                            .placeholder(format!("{entity_name}を選択"))
+                            .search_placeholder(format!("{entity_name}を検索"))
+                            .accessibility_label(label)
+                            .disabled(disabled),
+                        cx,
+                    ),
+                );
             }
             if !context_relation && (ddd || self.relation.is_some()) {
                 form = form.child(self.relation_field(graph, disabled, cx));
@@ -546,6 +676,7 @@ fn choice_select<T: Clone + PartialEq + 'static>(
     choices: Vec<Choice<T>>,
     value: Option<T>,
     searchable: bool,
+    field: Option<EditField>,
     subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
     cx: &mut Context<Editor>,
@@ -562,7 +693,15 @@ fn choice_select<T: Clone + PartialEq + 'static>(
         )
         .searchable(searchable)
     });
-    subscriptions.push(cx.subscribe(&select, |_, _, _: &SelectEvent<_>, cx| cx.notify()));
+    subscriptions.push(
+        cx.subscribe(&select, move |editor, _, _: &SelectEvent<_>, cx| {
+            if let Some(field) = field {
+                clear_validation(editor, field, cx);
+            } else {
+                cx.notify();
+            }
+        }),
+    );
     select
 }
 
@@ -584,12 +723,12 @@ fn relation_button(
             {
                 form.set_relation(relation, window, cx);
                 editor.error = None;
-                cx.notify();
+                clear_validation(editor, EditField::Target, cx);
             }
         }))
 }
 
-fn field(label: &'static str, input: impl IntoElement, cx: &App) -> impl IntoElement {
+fn field(label: &'static str, input: impl IntoElement, cx: &App) -> Stateful<Div> {
     div()
         .id(SharedString::from(format!("field-{label}")))
         .flex()
@@ -601,6 +740,21 @@ fn field(label: &'static str, input: impl IntoElement, cx: &App) -> impl IntoEle
                 .text_color(cx.theme().muted_foreground),
         )
         .child(input)
+}
+
+fn clear_validation(editor: &mut Editor, changed: EditField, cx: &mut Context<Editor>) {
+    if let Some(form) = &mut editor.form
+        && form.validation.as_ref().is_some_and(|(field, _)| {
+            *field == changed
+                || matches!(
+                    (*field, changed),
+                    (EditField::Target, EditField::Source) | (EditField::Source, EditField::Target)
+                )
+        })
+    {
+        form.validation = None;
+    }
+    cx.notify();
 }
 
 fn input_changed<T: 'static>(

@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::{
     core::canvas_view::CanvasView,
     core::graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
+    core::port::project::SaveProblem,
 };
 
 use super::exchange::{CONTEXT_MAP_VERSION, snapshot_version};
@@ -168,11 +169,11 @@ impl SqliteProject {
         let current = self
             .path
             .metadata()
-            .context("プロジェクトの保存先を参照できません")?;
+            .context(SaveProblem::OriginalUnverified)?;
         let locked = self.file.metadata()?;
         ensure!(
             (current.dev(), current.ino()) == (locked.dev(), locked.ino()),
-            "開いているプロジェクトのファイルが置き換えられました"
+            SaveProblem::ExternalChange
         );
         connect(&self.path)
     }

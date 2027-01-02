@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use anyhow::Result;
 
@@ -6,6 +6,25 @@ use crate::core::{canvas_view::CanvasView, graph::Graph};
 
 pub type Session = Arc<dyn ProjectSession>;
 pub type OpenedProject = (Session, Graph, CanvasView);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveProblem {
+    ExternalChange,
+    OriginalUnverified,
+    Unconfirmed,
+}
+
+impl fmt::Display for SaveProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ExternalChange => "開いているプロジェクトの外部変更を検出しました",
+            Self::OriginalUnverified => "元のプロジェクトファイルを確認できません",
+            Self::Unconfirmed => "保存内容の永続化を確認できませんでした",
+        })
+    }
+}
+
+impl std::error::Error for SaveProblem {}
 
 pub trait ProjectSession: Send + Sync {
     fn path(&self) -> &Path;

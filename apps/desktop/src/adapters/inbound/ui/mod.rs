@@ -29,7 +29,7 @@ use crate::{
     core::{
         alignment::AlignmentChange,
         canvas_view::CanvasView,
-        edit::GraphItem as Selection,
+        edit::{EditError, GraphItem as Selection},
         graph::{ContextPosition, Graph, Position, ProjectMode, card_label},
         port::project::Session,
     },
@@ -38,7 +38,7 @@ use crate::{
 use self::{
     canvas::{ContextConnection, Viewport},
     display_settings::DisplaySettings,
-    files::Command,
+    files::{Command, SaveFailure},
     form::Form,
 };
 
@@ -82,6 +82,7 @@ struct Editor {
     busy: bool,
     status: Option<String>,
     error: Option<String>,
+    save_failure: Option<SaveFailure>,
 }
 
 pub fn run(project_files: Arc<ProjectFiles>) {
@@ -243,6 +244,7 @@ impl Editor {
             busy: false,
             status: None,
             error,
+            save_failure: None,
         }
     }
 
@@ -290,6 +292,7 @@ impl Editor {
         self.saved_canvas_view = view;
         self.refresh_positions_dirty();
         self.content_dirty = false;
+        self.save_failure = None;
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -297,6 +300,10 @@ impl Editor {
             self.has_changes(cx)
                 || self.viewport.view() != self.saved_canvas_view
                 || project.needs_upgrade()
+                || self
+                    .save_failure
+                    .as_ref()
+                    .is_some_and(SaveFailure::is_overwrite)
         })
     }
 
@@ -381,7 +388,7 @@ impl Editor {
         true
     }
 
-    fn apply_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    fn apply_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), EditError> {
         if let Some(form) = &mut self.form
             && form.dirty(cx)
         {
@@ -393,6 +400,15 @@ impl Editor {
         self.error = None;
         cx.notify();
         Ok(())
+    }
+
+    fn show_form_error(&mut self, error: &EditError, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            self.inspector_visible = true;
+            self.error = None;
+            form.show_validation(error, window, cx);
+            cx.notify();
+        }
     }
 
     fn revert_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,6 +542,8 @@ impl Editor {
             .unwrap_or_else(|| "プロジェクト未選択".to_owned());
         let status = if self.busy {
             "処理中…".to_owned()
+        } else if let Some(failure) = &self.save_failure {
+            failure.status().to_owned()
         } else if self.has_changes(cx) {
             self.status.as_ref().map_or_else(
                 || "未保存の変更あり".to_owned(),
@@ -578,7 +596,11 @@ impl Editor {
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(if self.save_failure.is_some() && !self.busy {
+                                    cx.theme().danger
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
                                 .child(status),
                         )
                     }),
@@ -608,6 +630,80 @@ impl Editor {
                             .menu_with_enable("JSON 書出…", Box::new(ExportJson), has_project)
                     }),
             )
+    }
+
+    fn save_failure_notice(&self, failure: &SaveFailure, cx: &Context<Self>) -> impl IntoElement {
+        let (label, command) = failure.recovery();
+        div()
+            .id("save-failure-notice")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().danger.opacity(0.10))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("save-failure-message")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(failure.message())
+                            .flex_1()
+                            .text_sm()
+                            .child(failure.message()),
+                    )
+                    .child(
+                        Button::new("save-recovery")
+                            .label(label)
+                            .small()
+                            .primary()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |editor, _, window, cx| {
+                                editor.command(command.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("save-failure-details-toggle")
+                            .label(if failure.expanded {
+                                "詳細を隠す"
+                            } else {
+                                "詳細を表示"
+                            })
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|editor, _, _, cx| {
+                                if let Some(failure) = &mut editor.save_failure {
+                                    failure.expanded = !failure.expanded;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .when(failure.expanded, |notice| {
+                notice.child(
+                    div()
+                        .id("save-failure-detail-scroll")
+                        .max_h(px(80.))
+                        .child(
+                            div()
+                                .id("save-failure-details")
+                                .test_support()
+                                .aria_label(failure.detail.clone())
+                                .text_xs()
+                                .child(failure.detail.clone()),
+                        )
+                        .overflow_y_scrollbar(),
+                )
+            })
     }
 
     fn mode_menu(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -997,14 +1093,7 @@ impl Editor {
             };
             let disabled = self.busy || !form.dirty(cx);
             pane.child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
-                .child(
-                    div()
-                        .id("inspector-form")
-                        .min_h_0()
-                        .flex_1()
-                        .child(form.render(&self.graph, self.busy, cx))
-                        .overflow_y_scrollbar(),
-                )
+                .child(form.scroll_container(&self.graph, self.busy, cx))
                 .child(
                     div()
                         .flex()
@@ -1020,7 +1109,7 @@ impl Editor {
                                     if !editor.busy
                                         && let Err(error) = editor.apply_form(window, cx)
                                     {
-                                        editor.show_error(format!("{error:#}"), cx);
+                                        editor.show_form_error(&error, window, cx);
                                     }
                                 })),
                         )
@@ -1227,6 +1316,11 @@ impl Render for Editor {
                 editor.command(Command::Close, window, cx)
             }))
             .child(self.header(cx))
+            .children(
+                self.save_failure
+                    .as_ref()
+                    .map(|failure| self.save_failure_notice(failure, cx)),
+            )
             .child(body)
             .child(self.footer(cx))
     }
