@@ -23,6 +23,8 @@ stable ツールチェーンに `rustfmt` と `clippy` を追加してくださ�
 - `make lint` は全ターゲットを Clippy で検査し、警告をエラーとして扱います。
 - `make test` は Cargo のテストを実行します。
 
+[`tests/unit/`](tests/unit/) の単体テストだけを実行するには、`apps/desktop/` で `cargo +stable test --locked unit_tests::` を実行します。
+
 ### macOS のアプリを作成する
 
 Apple Silicon 搭載の Mac で実行します。リポジトリのルートからは `make app` で作成できます。

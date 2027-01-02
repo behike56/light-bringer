@@ -9,3 +9,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod project_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/mod.rs"]
+mod unit_tests;
