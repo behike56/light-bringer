@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,8 +11,9 @@ use crate::{
     application::ProjectFiles,
     core::{
         canvas_view::CanvasView,
+        edit::EditError,
         graph::{Graph, ProjectMode},
-        port::project::{OpenedProject, Session, has_extension},
+        port::project::{OpenedProject, SaveProblem, Session, has_extension},
     },
 };
 
@@ -41,6 +43,71 @@ impl Command {
                 | Self::Close
                 | Self::Quit
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveOperation {
+    Overwrite,
+    SaveAs,
+}
+
+impl fmt::Display for SaveOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Overwrite => "プロジェクトの保存に失敗しました",
+            Self::SaveAs => "プロジェクトの別名保存に失敗しました",
+        })
+    }
+}
+
+pub(super) struct SaveFailure {
+    operation: SaveOperation,
+    problem: Option<SaveProblem>,
+    pub(super) detail: String,
+    pub(super) expanded: bool,
+}
+
+impl SaveFailure {
+    pub(super) fn status(&self) -> &'static str {
+        match (self.operation, self.problem) {
+            (_, Some(SaveProblem::Unconfirmed)) => "保存を確認できません",
+            (SaveOperation::SaveAs, _) => "別名で保存できませんでした",
+            (SaveOperation::Overwrite, _) => "保存できませんでした",
+        }
+    }
+
+    pub(super) fn message(&self) -> &'static str {
+        match (self.operation, self.problem) {
+            (SaveOperation::SaveAs, Some(SaveProblem::Unconfirmed)) => {
+                "選んだ保存先にファイルを作成しましたが、保存を確認できません。別の保存先を選べます。"
+            }
+            (SaveOperation::SaveAs, _) => "編集中の内容は残っています。保存先を選び直せます。",
+            (_, Some(SaveProblem::ExternalChange)) => {
+                "ファイルに外部変更があったため、上書きを中止しました。編集中の内容は残っています。"
+            }
+            (_, Some(SaveProblem::OriginalUnverified)) => {
+                "元のファイルを確認できないため、上書きを中止しました。編集中の内容は残っています。"
+            }
+            (_, Some(SaveProblem::Unconfirmed)) => {
+                "ファイルを置き換えましたが、保存を確認できません。編集中の内容は残っています。"
+            }
+            (_, None) => "編集中の内容は残っています。保存を再試行できます。",
+        }
+    }
+
+    pub(super) fn recovery(&self) -> (&'static str, Command) {
+        match (self.operation, self.problem) {
+            (SaveOperation::SaveAs, _) => ("保存先を選び直す", Command::SaveAs),
+            (_, Some(SaveProblem::ExternalChange | SaveProblem::OriginalUnverified)) => {
+                ("別名で保存", Command::SaveAs)
+            }
+            _ => ("保存を再試行", Command::Save),
+        }
+    }
+
+    pub(super) fn is_overwrite(&self) -> bool {
+        self.operation == SaveOperation::Overwrite
     }
 }
 
@@ -140,6 +207,7 @@ impl Editor {
             cx.update(|window, cx| {
                 editor
                     .update(cx, |editor, cx| {
+                        editor.busy = false;
                         match result {
                             Ok(Outcome::Stay) => {}
                             Ok(Outcome::ProjectClosed) => {
@@ -157,6 +225,7 @@ impl Editor {
                                 editor.content_dirty = false;
                                 editor.status = None;
                                 editor.error = None;
+                                editor.save_failure = None;
                                 window.set_window_title("Light Bringer");
                                 editor.focus.focus(window, cx);
                             }
@@ -190,9 +259,21 @@ impl Editor {
                                 editor.set_project(project, window);
                                 editor.focus.focus(window, cx);
                             }
-                            Err(error) => editor.show_error(format!("{error:#}"), cx),
+                            Err(error) => {
+                                if let Some(&operation) = error.downcast_ref::<SaveOperation>() {
+                                    editor.save_failure = Some(SaveFailure {
+                                        operation,
+                                        problem: error.downcast_ref::<SaveProblem>().copied(),
+                                        detail: format!("{error:#}"),
+                                        expanded: false,
+                                    });
+                                } else if let Some(error) = error.downcast_ref::<EditError>() {
+                                    editor.show_form_error(error, window, cx);
+                                } else {
+                                    editor.show_error(format!("{error:#}"), cx);
+                                }
+                            }
                         }
-                        editor.busy = false;
                         cx.notify();
                     })
                     .ok();
@@ -210,6 +291,7 @@ impl Editor {
             .to_string_lossy();
         window.set_window_title(&format!("{name} — Light Bringer"));
         self.project = Some(project);
+        self.save_failure = None;
     }
 }
 
@@ -236,7 +318,7 @@ async fn save(editor: &WeakEntity<Editor>, cx: &mut AsyncWindowContext) -> Resul
         .spawn(async move {
             project
                 .save(&graph, view)
-                .context("プロジェクトの保存に失敗しました")?;
+                .context(SaveOperation::Overwrite)?;
             Ok::<_, anyhow::Error>(graph)
         })
         .await?;
@@ -356,12 +438,16 @@ async fn run_command(
                 .unwrap_or_default()
                 .to_string_lossy();
             let suggested = format!("{name} のコピー.lbproj");
-            let Some(path) = choose_project_destination(&directory, &suggested, cx).await? else {
+            let Some(path) = choose_project_destination(&directory, &suggested, cx)
+                .await
+                .context(SaveOperation::SaveAs)?
+            else {
                 return Ok(Outcome::Stay);
             };
             let (_, graph, view) = capture_snapshot(editor, cx)?;
             create_project(files, path, graph, view, cx)
                 .await
+                .context(SaveOperation::SaveAs)
                 .map(Outcome::SavedAs)
         }
         Command::CloseProject => Ok(Outcome::ProjectClosed),
@@ -439,6 +525,83 @@ mod tests {
         core::{canvas_view::CanvasView, graph::Graph},
         project_tests::legacy_fixture,
     };
+
+    use super::{Command, SaveFailure, SaveOperation, SaveProblem};
+
+    #[test]
+    fn offers_safe_recovery_for_an_overwrite_failure() {
+        for (problem, status, explanation, label, command) in [
+            (
+                Some(SaveProblem::ExternalChange),
+                "保存できませんでした",
+                "外部変更があったため、上書きを中止しました",
+                "別名で保存",
+                Command::SaveAs,
+            ),
+            (
+                Some(SaveProblem::OriginalUnverified),
+                "保存できませんでした",
+                "元のファイルを確認できないため、上書きを中止しました",
+                "別名で保存",
+                Command::SaveAs,
+            ),
+            (
+                Some(SaveProblem::Unconfirmed),
+                "保存を確認できません",
+                "ファイルを置き換えましたが、保存を確認できません",
+                "保存を再試行",
+                Command::Save,
+            ),
+            (
+                None,
+                "保存できませんでした",
+                "保存を再試行できます",
+                "保存を再試行",
+                Command::Save,
+            ),
+        ] {
+            let failure = SaveFailure {
+                operation: SaveOperation::Overwrite,
+                problem,
+                detail: String::new(),
+                expanded: false,
+            };
+
+            let (actual_label, actual_command) = failure.recovery();
+
+            assert_eq!(failure.status(), status, "{problem:?}");
+            assert!(failure.message().contains(explanation), "{problem:?}");
+            assert_eq!(actual_label, label, "{problem:?}");
+            assert!(
+                actual_command == command,
+                "recovery command for {problem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lets_the_user_choose_a_new_destination_after_save_as_fails() {
+        for (problem, status) in [
+            (None, "別名で保存できませんでした"),
+            (Some(SaveProblem::Unconfirmed), "保存を確認できません"),
+        ] {
+            let failure = SaveFailure {
+                operation: SaveOperation::SaveAs,
+                problem,
+                detail: String::new(),
+                expanded: false,
+            };
+
+            let (label, command) = failure.recovery();
+
+            assert_eq!(failure.status(), status, "{problem:?}");
+            assert_eq!(label, "保存先を選び直す", "{problem:?}");
+            assert!(
+                command == Command::SaveAs,
+                "recovery command for {problem:?}"
+            );
+        }
+    }
 
     fn open_test_editor(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Editor>) {
         cx.update(|cx| {
@@ -1160,7 +1323,9 @@ mod tests {
                 state.project.as_ref().unwrap().path(),
                 legacy.canonicalize().unwrap()
             );
-            assert!(state.error.as_ref().unwrap().contains("同名ファイル"));
+            let failure = state.save_failure.as_ref().unwrap();
+            assert!(failure.detail.contains("同名ファイル"));
+            assert_eq!(failure.recovery().0, "保存先を選び直す");
         });
 
         let migrated = directory.path().join("migrated.lbproj");
@@ -1265,19 +1430,32 @@ mod tests {
         });
         assert!(ProjectFile::open(&path).is_err());
 
+        click(cx, window, "toggle-inspector");
+        cx.update(|cx| assert!(!editor.read(cx).inspector_visible));
         close_project(cx, window);
         cx.simulate_prompt_answer("保存");
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
             .await;
         cx.update(|cx| {
-            let editor = editor.read(cx);
-            assert!(editor.error.is_some());
-            assert!(editor.selection() == selection);
-            assert!(editor.has_changes(cx));
+            let state = editor.read(cx);
+            assert!(state.inspector_visible);
+            assert!(state.save_failure.is_none());
+            assert!(state.selection() == selection);
+            assert!(state.has_changes(cx));
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        window.within("field-ノード名").find("field-error").label(),
+                        Some("名前を入力してください")
+                    );
+                })
+                .unwrap();
         });
         cx.update(|cx| {
             window
-                .update(cx, |_, window, cx| window.input("注文", cx))
+                .update(cx, |_, window, cx| {
+                    window.within("field-ノード名").input("注文", cx)
+                })
                 .unwrap()
         });
 
@@ -1332,12 +1510,69 @@ mod tests {
             .await;
         cx.update(|cx| {
             let editor = editor.read(cx);
-            assert!(editor.error.as_ref().unwrap().contains("外部変更"));
+            assert!(
+                editor
+                    .save_failure
+                    .as_ref()
+                    .unwrap()
+                    .detail
+                    .contains("外部変更")
+            );
             assert!(editor.has_changes(cx));
             assert_eq!(editor.graph.nodes().len(), 2);
         });
         assert!(ProjectFile::open(&path).is_err());
 
+        let assert_recovery_notice = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, _| {
+                        assert_eq!(
+                            window.find("editor-status").label(),
+                            Some("保存できませんでした")
+                        );
+                        assert_eq!(window.find("save-recovery").label(), Some("別名で保存"));
+                        assert!(
+                            window
+                                .find("save-failure-details")
+                                .label()
+                                .unwrap()
+                                .contains("外部変更")
+                        );
+                    })
+                    .unwrap();
+            });
+        };
+        click(cx, window, "save-failure-details-toggle");
+        assert_recovery_notice(cx);
+        click(cx, window, "save-recovery");
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        assert_recovery_notice(cx);
+        cx.update(|cx| {
+            let editor = editor.read(cx);
+            assert!(editor.has_changes(cx));
+            assert_eq!(editor.graph.nodes().len(), 2);
+        });
+
+        let recovered = directory.path().join("recovered.lbproj");
+        click(cx, window, "save-recovery");
+        cx.simulate_new_path_selection(|_| Some(recovered.clone()));
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(state.save_failure.is_none());
+            assert!(!state.has_changes(cx));
+            assert_eq!(
+                state.project.as_ref().unwrap().path(),
+                recovered.canonicalize().unwrap()
+            );
+        });
+
+        click(cx, window, "add-node");
         close_project(cx, window);
         cx.simulate_prompt_answer("破棄");
         cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
@@ -1345,6 +1580,181 @@ mod tests {
         cx.update(|cx| assert!(editor.read(cx).project.is_none()));
         assert_eq!(fs::read(&path).unwrap(), saved_bytes);
         assert_eq!(ProjectFile::open(&path).unwrap().1, saved);
+        let (_, recovered_graph, _) = ProjectFile::open(&recovered).unwrap();
+        assert!(
+            recovered_graph
+                .nodes()
+                .values()
+                .any(|node| node.name == "未保存のノード")
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn shows_missing_relation_endpoints_beside_their_controls(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("relations.lbproj");
+        let (graph, order, _) = crate::project_tests::sample().unwrap();
+        ProjectFile::create(&path, &graph, CanvasView::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        cx.run_until_parked();
+        click(cx, window, "welcome-open");
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        let timeout = Duration::from_secs(4);
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+
+        click(cx, window, "add-edge");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| window.input("注文の関係", cx))
+                .unwrap()
+        });
+        click(cx, window, "apply");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let mut source = window.within("field-始点");
+                    assert_eq!(
+                        source.find("field-error").label(),
+                        Some("始点ノードを選んでください")
+                    );
+                    source.click("input", cx);
+                    window.click(order.to_string(), cx);
+                })
+                .unwrap();
+        });
+        cx.wait_for(window, timeout, |window, _| {
+            window.find("始点").expanded() == Some(false)
+        })
+        .await;
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, _| {
+                    assert!(
+                        window
+                            .within("field-始点")
+                            .try_find("field-error")
+                            .is_none()
+                    );
+                })
+                .unwrap();
+        });
+        click(cx, window, "apply");
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert_eq!(state.graph, graph);
+            assert!(state.has_changes(cx));
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        window.within("field-終点").find("field-error").label(),
+                        Some("終点ノードを選んでください")
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn retries_when_the_save_could_not_be_confirmed(cx: &mut TestAppContext) {
+        use std::{
+            path::Path,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use crate::core::port::project::{ProjectSession, SaveProblem};
+
+        struct FailFirstSave {
+            project: ProjectFile,
+            fail: AtomicBool,
+        }
+
+        impl ProjectSession for FailFirstSave {
+            fn path(&self) -> &Path {
+                self.project.path()
+            }
+
+            fn matches_path(&self, path: &Path) -> bool {
+                self.project.matches_path(path)
+            }
+
+            fn reload(&self) -> anyhow::Result<(Graph, CanvasView)> {
+                self.project.reload()
+            }
+
+            fn needs_upgrade(&self) -> bool {
+                self.project.needs_upgrade()
+            }
+
+            fn saved_graph(&self) -> anyhow::Result<Graph> {
+                self.project.saved_graph()
+            }
+
+            fn save(&self, graph: &Graph, view: CanvasView) -> anyhow::Result<()> {
+                if self.fail.swap(false, Ordering::Relaxed) {
+                    return Err(SaveProblem::Unconfirmed.into());
+                }
+                self.project.save(graph, view)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("retry.lbproj");
+        let project = ProjectFile::create(&path, &Graph::default(), CanvasView::default()).unwrap();
+        let (window, editor) = open_test_editor(cx);
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_project(
+                            Arc::new(FailFirstSave {
+                                project,
+                                fail: AtomicBool::new(true),
+                            }),
+                            window,
+                        );
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        click(cx, window, "zoom-in");
+        click(cx, window, "保存");
+        let timeout = Duration::from_secs(4);
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        let view = cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(!state.has_changes(cx));
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        window.find("editor-status").label(),
+                        Some("保存を確認できません")
+                    );
+                    assert_eq!(window.find("save-recovery").label(), Some("保存を再試行"));
+                })
+                .unwrap();
+            editor.read(cx).viewport.view()
+        });
+
+        click(cx, window, "save-recovery");
+        cx.wait_for(window, timeout, |_, cx| !editor.read(cx).busy)
+            .await;
+        cx.update(|cx| {
+            let state = editor.read(cx);
+            assert!(state.save_failure.is_none());
+            assert_eq!(state.project.as_ref().unwrap().reload().unwrap().1, view);
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.find("editor-status").label(), Some("保存しました"));
+                })
+                .unwrap();
+        });
     }
 
     #[gpui_kit::test]

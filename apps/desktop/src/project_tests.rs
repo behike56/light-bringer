@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::{
     adapters::outbound::{exchange, project::ProjectFile, storage::SqliteProject},
     core::graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
-    core::{canvas_view::CanvasView, port::project::ProjectSession},
+    core::{
+        canvas_view::CanvasView,
+        port::project::{ProjectSession, SaveProblem},
+    },
 };
 
 pub(crate) fn sample() -> Result<(Graph, Uuid, Uuid)> {
@@ -448,6 +451,10 @@ fn container_detects_hardlinks_on_open_and_save() -> Result<()> {
     fs::hard_link(&path, &alias)?;
     let (graph, _, _) = sample()?;
     let error = project.save(&graph, CanvasView::default()).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SaveProblem>(),
+        Some(&SaveProblem::OriginalUnverified)
+    );
     assert!(format!("{error:#}").contains("ハードリンク"));
     assert_eq!(fs::read(&path)?, before);
     drop(project);
@@ -479,24 +486,20 @@ fn container_refuses_in_place_edits_and_same_content_replacements() -> Result<()
     let original = fs::read(&path)?;
     let external = fs::read(&alternate)?;
     fs::write(&path, &external)?;
-    assert!(
-        format!(
-            "{:#}",
-            project.save(&changes, CanvasView::default()).unwrap_err()
-        )
-        .contains("外部変更")
+    let error = project.save(&changes, CanvasView::default()).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SaveProblem>(),
+        Some(&SaveProblem::ExternalChange)
     );
     assert_eq!(fs::read(&path)?, external);
     assert_eq!(project.saved_graph()?, graph);
 
     fs::write(&alternate, &original)?;
     fs::rename(&alternate, &path)?;
-    assert!(
-        format!(
-            "{:#}",
-            project.save(&changes, CanvasView::default()).unwrap_err()
-        )
-        .contains("外部変更")
+    let error = project.save(&changes, CanvasView::default()).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SaveProblem>(),
+        Some(&SaveProblem::ExternalChange)
     );
     assert_eq!(fs::read(&path)?, original);
     assert!(ProjectFile::create(&path, &changes, CanvasView::default()).is_err());

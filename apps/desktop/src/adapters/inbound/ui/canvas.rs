@@ -2191,15 +2191,13 @@ mod tests {
         .await;
         click(cx, "apply");
         cx.update(|cx| {
-            let editor = editor.read(cx);
-            assert_eq!(editor.graph, expected);
-            assert!(
-                editor
-                    .error
-                    .as_ref()
-                    .unwrap()
-                    .contains("event_storming_relation")
-            );
+            assert_eq!(editor.read(cx).graph, expected);
+            window
+                .update(cx, |_, window, _| {
+                    let error = window.within("field-終点").find("field-error");
+                    assert!(error.label().unwrap().contains("event_storming_relation"));
+                })
+                .unwrap();
         });
         click(cx, "free-relation");
         click(cx, "apply");
@@ -2208,7 +2206,16 @@ mod tests {
             let edge = &editor.graph.edges()[&typed_edge];
             assert_eq!((edge.source_id, edge.target_id), (event, event));
             assert!(edge.event_storming_relation.is_none());
-            assert!(editor.error.is_none());
+            window
+                .update(cx, |_, window, _| {
+                    assert!(
+                        window
+                            .within("field-終点")
+                            .try_find("field-error")
+                            .is_none()
+                    );
+                })
+                .unwrap();
         });
     }
 }
