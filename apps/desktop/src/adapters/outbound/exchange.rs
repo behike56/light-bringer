@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::graph::{ContextMapRecords, Edge, Graph, Node, Position, ProjectMode};
+use crate::core::graph::{ContextMapRecords, Edge, Graph, Node, Position, ProjectMode};
 
 pub const CONTEXT_MAP_VERSION: u32 = 3;
 

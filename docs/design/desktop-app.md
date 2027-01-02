@@ -67,22 +67,21 @@ ID は作成時に発行する UUID とします。名前と関係名は前後�
 
 単一の Rust プロセスで画面、編集処理、永続化を実行します。画面は編集操作を Rust の関数として呼び出します。
 
+下図の矢印はコードの依存方向を示します。起動時に `bootstrap` がアダプタを接続します。
+
 ```mermaid
 flowchart LR
-    UI["画面・キャンバス"] --> Graph["グラフ編集・入力検証"]
-    UI --> Storage["プロジェクト保存・読込"]
-    UI --> Exchange["JSON 入出力"]
-    Storage --> Graph
-    Exchange --> Graph
-    Storage --> DB[("プロジェクト SQLite")]
+    Bootstrap["bootstrap"] --> Inbound["GPUI・CLI"]
+    Bootstrap --> Outbound["プロジェクトファイル・JSON・Neo4j"]
+    Inbound --> Application["プロジェクト操作"]
+    Inbound --> Core["グラフ編集・整列・公開判定"]
+    Inbound --> Ports["外部操作のポート"]
+    Application --> Ports
+    Outbound --> Ports
+    Outbound --> Core
 ```
 
-| モジュール | 責務 |
-| --- | --- |
-| `ui` | gpui-kit の画面、入力イベント、選択・表示状態、保存状態の表示 |
-| `graph` | ノードとエッジのモデル、編集操作、入力と参照の検証 |
-| `storage` | `rusqlite` による SQLite の読み書き、トランザクション、スキーマ更新 |
-| `exchange` | `serde` と `serde_json` による交換形式の読み書き |
+たとえば、カードの整列では画面から選択とカード寸法を渡し、コアから返った座標を適用します。保存では、フォームを反映したグラフをバックグラウンドで保存ポートに渡し、成功後に画面の保存状態を更新します。 [コードの構成](../../apps/desktop/README.md#コードの構成)
 
 ### 技術選定の理由
 

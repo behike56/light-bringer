@@ -25,12 +25,17 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::{
-    graph::{ContextPosition, Graph, Position, ProjectMode, card_label},
-    project::{CanvasView, ProjectFile},
+    application::ProjectFiles,
+    core::{
+        alignment::AlignmentChange,
+        canvas_view::CanvasView,
+        edit::GraphItem as Selection,
+        graph::{ContextPosition, Graph, Position, ProjectMode, card_label},
+        port::project::Session,
+    },
 };
 
 use self::{
-    alignment::AlignmentChange,
     canvas::{ContextConnection, Viewport},
     display_settings::DisplaySettings,
     files::Command,
@@ -52,14 +57,6 @@ gpui_kit::actions!(
     ]
 );
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Node(Uuid),
-    Edge(Uuid),
-    Context(Uuid),
-    ContextRelation(Uuid),
-}
-
 struct Editor {
     focus: FocusHandle,
     canvas_focus: FocusHandle,
@@ -67,7 +64,8 @@ struct Editor {
     sidebar_visible: bool,
     context_sidebar: bool,
     inspector_visible: bool,
-    project: Option<Arc<ProjectFile>>,
+    project_files: Arc<ProjectFiles>,
+    project: Option<Session>,
     graph: Graph,
     form: Option<Form>,
     multi_selection: BTreeSet<Uuid>,
@@ -86,7 +84,7 @@ struct Editor {
     error: Option<String>,
 }
 
-pub fn run() {
+pub fn run(project_files: Arc<ProjectFiles>) {
     let app = application();
 
     // Finder can deliver file URLs before the first window exists.
@@ -147,7 +145,7 @@ pub fn run() {
             match open_window(options, cx, |window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.new(|cx| Editor::new(focus, DisplaySettings::path(), cx))
+                cx.new(|cx| Editor::new(focus, DisplaySettings::path(), project_files, cx))
             }) {
                 Ok((handle, editor)) => {
                     let editor = editor.downgrade();
@@ -191,7 +189,22 @@ pub fn run() {
 }
 
 impl Editor {
-    fn new(focus: FocusHandle, display_settings_path: Option<PathBuf>, cx: &App) -> Self {
+    #[cfg(test)]
+    fn new_for_test(focus: FocusHandle, display_settings_path: Option<PathBuf>, cx: &App) -> Self {
+        Self::new(
+            focus,
+            display_settings_path,
+            crate::bootstrap::project_files(),
+            cx,
+        )
+    }
+
+    fn new(
+        focus: FocusHandle,
+        display_settings_path: Option<PathBuf>,
+        project_files: Arc<ProjectFiles>,
+        cx: &App,
+    ) -> Self {
         let (display_settings, error) = match display_settings_path
             .as_deref()
             .map(DisplaySettings::load)
@@ -212,6 +225,7 @@ impl Editor {
             sidebar_visible: true,
             context_sidebar: false,
             inspector_visible: true,
+            project_files,
             project: None,
             graph: Graph::default(),
             form: None,

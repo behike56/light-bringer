@@ -14,10 +14,11 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
-    exchange::{CONTEXT_MAP_VERSION, snapshot_version},
-    graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
-    project::CanvasView,
+    core::canvas_view::CanvasView,
+    core::graph::{CardKind, DddRelation, Edge, Graph, Node, Position, ProjectMode},
 };
+
+use super::exchange::{CONTEXT_MAP_VERSION, snapshot_version};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"LBGR");
 

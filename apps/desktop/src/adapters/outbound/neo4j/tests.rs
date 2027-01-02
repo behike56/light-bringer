@@ -4,7 +4,14 @@ use reqwest::Url;
 use tempfile::tempdir;
 
 use super::*;
-use crate::project_tests::{legacy_fixture, sample};
+use crate::{
+    adapters::outbound::{project, snapshots::LocalSnapshots},
+    core::{
+        graph::ProjectMode,
+        port::project::{ProjectSession, SnapshotFiles},
+    },
+    project_tests::{legacy_fixture, sample},
+};
 
 #[test]
 fn source_formats_produce_the_same_snapshot_without_opening_an_editing_session() -> Result<()> {
@@ -19,7 +26,7 @@ fn source_formats_produce_the_same_snapshot_without_opening_an_editing_session()
     let legacy_json = legacy_fixture(&sqlite, &graph)?;
     fs::write(&json, legacy_json)?;
     for (file, version) in [(&container, 2), (&sqlite, 1), (&json, 1)] {
-        let (found, loaded) = read_source(file)?;
+        let (found, loaded) = LocalSnapshots.read_source(file)?;
         assert_eq!(found, version);
         assert_eq!(loaded, graph);
         assert_eq!(graph_hash(&loaded)?, graph_hash(&graph)?);
@@ -32,11 +39,29 @@ fn source_formats_produce_the_same_snapshot_without_opening_an_editing_session()
         reordered[key].as_array_mut().unwrap().reverse();
     }
     fs::write(&json, serde_json::to_vec(&reordered)?)?;
-    assert_eq!(graph_hash(&read_source(&json)?.1)?, graph_hash(&graph)?);
+    assert_eq!(
+        graph_hash(&LocalSnapshots.read_source(&json)?.1)?,
+        graph_hash(&graph)?
+    );
 
     reordered["edges"][0]["target_id"] = json!(Uuid::new_v4());
     fs::write(&json, serde_json::to_vec(&reordered)?)?;
-    assert!(read_source(&json).is_err());
+    assert!(LocalSnapshots.read_source(&json).is_err());
+    Ok(())
+}
+
+#[test]
+fn stored_head_keeps_context_map_for_snapshot_reads_and_omits_it_from_cli_output() -> Result<()> {
+    let public = json!({ "revision": 2, "mode": "ddd", "content_hash": "hash" });
+    let old: StoredHead = serde_json::from_value(public.clone())?;
+    let mut stored = public.clone();
+    stored["context_map"] = json!("{\"contexts\":[]}");
+    let current: StoredHead = serde_json::from_value(stored)?;
+
+    assert!(old != current);
+    assert!(old.context_map.is_none());
+    assert_eq!(current.context_map.as_deref(), Some(r#"{"contexts":[]}"#));
+    assert_eq!(serde_json::to_value(current.metadata)?, public);
     Ok(())
 }
 
@@ -53,7 +78,7 @@ fn database(role: &str, project_id: Uuid) -> Result<Neo4j> {
 #[test]
 #[ignore = "requires a disposable Neo4j database over HTTPS"]
 fn neo4j_publication_is_atomic_idempotent_and_project_scoped() -> Result<()> {
-    use crate::graph::{BoundedContext, ContextPattern, ContextRelation, DomainKind};
+    use crate::core::graph::{BoundedContext, ContextPattern, ContextRelation, DomainKind};
 
     let project_id = Uuid::new_v4();
     let other_id = Uuid::new_v4();
@@ -260,7 +285,7 @@ fn neo4j_search_returns_the_directed_ddd_path_and_retries_if_publication_changes
         }
         Ok(())
     })?;
-    assert_eq!(head.revision, 2);
+    assert_eq!(head.metadata.revision, 2);
     assert_eq!(read_count.get(), 2);
     assert!(reader.search(ids[0], 3, 1)?.1.is_empty());
     Ok(())

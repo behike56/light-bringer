@@ -194,14 +194,24 @@ impl Graph {
             self.nodes.contains_key(&node_id),
             "所属を設定するカード {node_id} がありません"
         );
+        self.validate_membership_target(context_id)?;
+        if let Some(id) = context_id {
+            self.context_map.memberships.insert(node_id, id);
+        } else {
+            self.context_map.memberships.remove(&node_id);
+        }
+        Ok(())
+    }
+
+    pub(in crate::core) fn validate_membership_target(
+        &self,
+        context_id: Option<Uuid>,
+    ) -> Result<()> {
         if let Some(id) = context_id {
             ensure!(
                 self.context_map.contexts.contains_key(&id),
                 "所属先のコンテキスト {id} がありません"
             );
-            self.context_map.memberships.insert(node_id, id);
-        } else {
-            self.context_map.memberships.remove(&node_id);
         }
         Ok(())
     }
